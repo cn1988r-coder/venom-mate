@@ -479,10 +479,10 @@ for _lst in ("packages.x86_64", "airootfs/usr/share/venom/installed-packages.x86
     _pkgs = (root / _lst).read_text().splitlines()
     assert "wpa_supplicant" in _pkgs, f"{_lst} must include wpa_supplicant (WiFi backend)"
     assert "wireless-regdb" in _pkgs, f"{_lst} must include wireless-regdb"
-        # Without xdg-user-dirs in the INSTALLED system, nothing creates the
-            # user's XDG folders (Imagens, Musica, Videos...) after install --
-                # they only exist in the live session. Carlos hit this Dec 9, 2026.
-                    assert "xdg-user-dirs" in _pkgs, f"{_lst} must include xdg-user-dirs (creates the user folders)"
+    # Without xdg-user-dirs in the INSTALLED system, nothing creates the
+    # user's XDG folders (Imagens, Musica, Videos...) after install --
+    # they only exist in the live session. Carlos hit this Dec 9, 2026.
+    assert "xdg-user-dirs" in _pkgs, f"{_lst} must include xdg-user-dirs (creates the user folders)"
 # UEFI memtest entry must name the file mkarchiso actually installs.
 assert "memtest86x64.efi" in (root / "efiboot/loader/entries/venom-x86_64-memtest86+.conf").read_text(), "UEFI memtest entry must reference memtest86x64.efi"
 # Hostname and clock.
