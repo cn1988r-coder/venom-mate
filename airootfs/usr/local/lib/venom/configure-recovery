@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# VENOM first-boot recovery setup. Runs only on the installed target system.
+# Adapted from the Venom stable branch (forja-iso
+# origin/feature/venom-os-xfce-stable, build/install-overlay/usr/local/lib/venom/configure-recovery):
+# Timeshift in Btrfs mode, weekly + daily snapshots with rotation, and
+# grub-btrfs integration so a snapshot can be booted from the GRUB menu.
+#
+# What it does, once, on first boot (venom-recovery-setup.service):
+#   - Checks the root is Btrfs with the /@ and /@home subvolumes; if not,
+#     it marks itself done and does nothing (no snapshots on non-Btrfs).
+#   - Writes /etc/timeshift/timeshift.json: weekly snapshots (keep 2),
+#     daily snapshots (keep 3), monthly (keep 2) and a boot snapshot
+#     (keep 3). Old snapshots are deleted automatically when the count
+#     is exceeded — that is the rotation: one new snapshot a week, the
+#     oldest one removed.
+#   - Enables cronie (the scheduler Timeshift uses) and grub-btrfsd
+#     (watches Timeshift snapshots and rebuilds the GRUB menu).
+#   - Creates the first snapshot ("VENOM OS primeiro snapshot").
+#
+# Note: Timeshift has no "on shutdown" schedule. The closest safe
+# equivalent is the boot snapshot plus the weekly/daily schedule, so a
+# broken update can always be rolled back from GRUB. A snapshot at
+# shutdown is not offered: it would delay every shutdown and could be
+# interrupted mid-snapshot.
+set -Eeuo pipefail
+
+MARKER=/var/lib/venom-os/recovery-configured
+LOG=/var/log/venom-recovery-setup.log
+install -d -m 0755 /var/log /var/lib/venom-os
+exec >>"$LOG" 2>&1
+
+if ! findmnt -n -t btrfs / >/dev/null 2>&1; then
+  echo "[VENOM] Raiz não é Btrfs; snapshots Timeshift não serão ativados."
+  touch "$MARKER"
+  exit 0
+fi
+
+ROOT_UUID="$(findmnt -n -o UUID -T /)"
+[[ "$ROOT_UUID" =~ ^[A-Fa-f0-9-]+$ ]] || { echo "[VENOM] UUID Btrfs inválido."; exit 1; }
+
+FSTAB=/etc/fstab
+grep -Eq '[[:space:]]/[[:space:]].*subvol=/?@([,[:space:]]|$)' "$FSTAB" || {
+  echo "[VENOM] fstab não monta o subvolume @ em /."
+  exit 1
+}
+grep -Eq '[[:space:]]/home[[:space:]].*subvol=/?@home([,[:space:]]|$)' "$FSTAB" || {
+  echo "[VENOM] fstab não monta @home em /home."
+  exit 1
+}
+
+install -d -m 0755 /etc/timeshift /etc/mkinitcpio.conf.d
+gtk-update-icon-cache -f /usr/share/icons/hicolor || true
+papirus-folders -C blue --theme Papirus-Dark || true
+cat >/etc/timeshift/timeshift.json <<EOF
+{
+  "backup_device_uuid": "$ROOT_UUID",
+  "parent_device_uuid": "",
+  "do_first_run": "false",
+  "btrfs_mode": "true",
+  "include_btrfs_home_for_backup": "true",
+  "include_btrfs_home_for_restore": "true",
+  "stop_cron_emails": "true",
+  "btrfs_use_qgroup": "true",
+  "schedule_monthly": "false",
+  "schedule_weekly": "true",
+  "schedule_daily": "true",
+  "schedule_hourly": "false",
+  "schedule_boot": "true",
+  "count_monthly": "2",
+  "count_weekly": "2",
+  "count_daily": "3",
+  "count_hourly": "6",
+  "count_boot": "3",
+  "snapshot_size": "0",
+  "snapshot_count": "0",
+  "date_format": "%Y-%m-%d %H:%M:%S",
+  "exclude": [],
+  "exclude-apps": []
+}
+EOF
+
+cat >/etc/mkinitcpio.conf.d/venom-btrfs.conf <<'EOF'
+MODULES+=(btrfs)
+BINARIES+=(btrfs)
+EOF
+
+if [[ -f /etc/default/grub ]]; then
+  if grep -q '^GRUB_PRELOAD_MODULES=' /etc/default/grub; then
+    sed -i 's/^GRUB_PRELOAD_MODULES=.*/GRUB_PRELOAD_MODULES="btrfs"/' /etc/default/grub
+  else
+    printf '\nGRUB_PRELOAD_MODULES="btrfs"\n' >>/etc/default/grub
+  fi
+fi
+
+mkinitcpio -P
+grub-mkconfig -o /boot/grub/grub.cfg
+systemctl enable cronie.service grub-btrfsd.service
+systemctl start cronie.service
+systemctl start grub-btrfsd.service
+timeshift --create --comments "VENOM OS primeiro snapshot" --tags O --scripted
+touch "$MARKER"
+echo "[VENOM] Timeshift Btrfs e integração GRUB configurados."

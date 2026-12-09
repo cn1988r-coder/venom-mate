@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# venom-backlight — save/restore of the panel backlight level, the root
+# half of the Venom MATE brightness-persistence fix (Carlos, Dec 9,
+# 2026: "eu reduzo o brilho, desligo o computador, e quando ligo de
+# novo o MATE não respeita — o brilho vem no máximo de novo").
+#
+# Why this exists: mate-power-manager applies its GSettings key
+# org.mate.power-manager brightness-ac (factory default 100.0) to the
+# hardware at every login, and that key is only ever updated by the
+# Fn-key path — a level set with the brightness applet slider is lost
+# on the next boot and the panel comes back at maximum. This helper is
+# the hardware anchor of the fix; the session half
+# (/usr/local/bin/venom-brightness-login) feeds the level saved here
+# back into GPM's own key at login, so GPM itself keeps the level.
+#
+# Subcommands (run by venom-brightness-restore.service, as root):
+#   save     read the current level of the real backlight device and
+#            store it in the state file (runs on clean shutdown).
+#   restore  write the stored level back to the device (runs early at
+#            boot, before the display manager).
+#
+# Device choice: among the entries of /sys/class/backlight with a
+# readable max_brightness > 0, prefer a real device (one with a
+# "device" link, as every kernel backlight class device has) and then
+# the largest max_brightness — on the target Dell that is
+# intel_backlight (max in the thousands), not acpi_video0 (max ~100),
+# which is the device that actually drives the panel.
+#
+# State file: /var/lib/venom/backlight, plain key=value lines
+# (device=, value=, max=), root-owned, mode 0644 so the session login
+# hook can read it. Writes are atomic (temp file + rename).
+#
+# Safety: a restore is clamped into [10% of max, max] — the panel can
+# never come back black (0) because of a stored 0, and never above the
+# device's own maximum. If the device recorded in the state file is
+# gone (driver/hardware changed), the level is scaled proportionally
+# onto the best device present. Every failure path logs to stderr
+# (the journal) and exits 0: a brightness helper must never fail a
+# boot or a shutdown.
+#
+# Bench overrides (tests only; unset on a real system):
+#   VENOM_BACKLIGHT_SYSFS_ROOT  default /sys/class/backlight
+#   VENOM_BACKLIGHT_STATE_FILE  default /var/lib/venom/backlight
+set -uo pipefail
+
+SYSFS_ROOT="${VENOM_BACKLIGHT_SYSFS_ROOT:-/sys/class/backlight}"
+STATE_FILE="${VENOM_BACKLIGHT_STATE_FILE:-/var/lib/venom/backlight}"
+STATE_DIR="$(dirname "$STATE_FILE")"
+MIN_PERCENT=10
+
+log() { echo "venom-backlight: $*" >&2; }
+
+# pick_device: print the chosen device directory, or nothing (and a
+# non-zero status) when no usable backlight device exists.
+pick_device() {
+  local pass d max best="" best_max=-1
+  # Pass 1: real devices (with a "device" link). Pass 2: any device.
+  for pass in 1 2; do
+    best=""
+    best_max=-1
+    for d in "$SYSFS_ROOT"/*/; do
+      d="${d%/}"
+      [[ -r "$d/max_brightness" && -r "$d/brightness" ]] || continue
+      if (( pass == 1 )) && [[ ! -e "$d/device" ]]; then
+        continue
+      fi
+      max="$(cat "$d/max_brightness" 2>/dev/null)" || continue
+      [[ "$max" =~ ^[0-9]+$ ]] && (( max > 0 )) || continue
+      if (( max > best_max )); then
+        best="$d"
+        best_max="$max"
+      fi
+    done
+    if [[ -n "$best" ]]; then
+      printf '%s\n' "$best"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cmd_save() {
+  local dev devname max cur tmp
+  dev="$(pick_device)" || {
+    log "save: no backlight device under $SYSFS_ROOT; nothing to save"
+    return 0
+  }
+  devname="$(basename "$dev")"
+  max="$(cat "$dev/max_brightness" 2>/dev/null)"
+  # actual_brightness is the level the hardware is really at (the
+  # "brightness" file can lag behind a firmware/Fn-key change).
+  if [[ -r "$dev/actual_brightness" ]]; then
+    cur="$(cat "$dev/actual_brightness" 2>/dev/null)"
+  else
+    cur="$(cat "$dev/brightness" 2>/dev/null)"
+  fi
+  if ! [[ "$cur" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || (( max <= 0 )); then
+    log "save: unreadable values on $devname (value='$cur' max='$max'); skipping"
+    return 0
+  fi
+  install -d -m 0755 "$STATE_DIR" || {
+    log "save: cannot create $STATE_DIR; skipping"
+    return 0
+  }
+  tmp="$STATE_FILE.tmp.$$"
+  if printf 'device=%s\nvalue=%s\nmax=%s\n' "$devname" "$cur" "$max" >"$tmp"; then
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+    log "save: $devname level $cur/$max stored in $STATE_FILE"
+  else
+    log "save: cannot write $tmp; skipping"
+    rm -f "$tmp"
+  fi
+  return 0
+}
+
+cmd_restore() {
+  local device="" value="" max_saved="" k v dev max_now min target
+  if [[ ! -r "$STATE_FILE" ]]; then
+    log "restore: no saved state at $STATE_FILE; leaving the level as-is"
+    return 0
+  fi
+  # Parse the state file line by line; never source it.
+  while IFS='=' read -r k v; do
+    case "$k" in
+      device) device="$v" ;;
+      value) value="$v" ;;
+      max) max_saved="$v" ;;
+    esac
+  done <"$STATE_FILE"
+  if ! [[ "$value" =~ ^[0-9]+$ && "$max_saved" =~ ^[0-9]+$ ]] || (( max_saved <= 0 )); then
+    log "restore: saved state is invalid (value='$value' max='$max_saved'); ignoring"
+    return 0
+  fi
+  # Prefer the very device the level was saved from; if it is gone,
+  # fall back to the best device present and scale proportionally.
+  if [[ -n "$device" && -r "$SYSFS_ROOT/$device/max_brightness" && -w "$SYSFS_ROOT/$device/brightness" ]]; then
+    dev="$SYSFS_ROOT/$device"
+  else
+    dev="$(pick_device)" || {
+      log "restore: no backlight device under $SYSFS_ROOT; nothing to restore"
+      return 0
+    }
+  fi
+  max_now="$(cat "$dev/max_brightness" 2>/dev/null)"
+  if ! [[ "$max_now" =~ ^[0-9]+$ ]] || (( max_now <= 0 )); then
+    log "restore: unreadable max_brightness on $dev; skipping"
+    return 0
+  fi
+  target=$(( value * max_now / max_saved ))
+  # Clamp: never black (at least MIN_PERCENT of max, and at least 1),
+  # never above the device's maximum.
+  min=$(( (max_now * MIN_PERCENT + 99) / 100 ))
+  (( min < 1 )) && min=1
+  (( target < min )) && target=$min
+  (( target > max_now )) && target=$max_now
+  if printf '%s' "$target" >"$dev/brightness" 2>/dev/null; then
+    log "restore: $(basename "$dev") level set to $target/$max_now (saved $value/$max_saved)"
+  else
+    log "restore: cannot write $dev/brightness; skipping"
+  fi
+  return 0
+}
+
+case "${1:-}" in
+  save) cmd_save ;;
+  restore) cmd_restore ;;
+  *)
+    echo "usage: venom-backlight {save|restore}" >&2
+    exit 2
+    ;;
+esac
