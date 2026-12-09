@@ -1,0 +1,17 @@
+// Venom OS live session: let the live user start the installer elevated
+// without a password. The installer must run as root — unprivileged it
+// cannot partition or mount the target and the install dies (the same
+// lesson as the build #120 QEMU test, Dec 7, 2026). The
+// desktop launcher runs `pkexec /usr/local/bin/venom-installer`, which
+// uses the action shipped with Venom itself
+// (/usr/share/polkit-1/actions/os.venom.Installer.policy, whose default
+// is auth_admin — a password prompt the passwordless live user can
+// never answer). This rule answers YES for the live user only.
+// The installed system has no liveuser and no installer desktop icon
+// (venom-pacstrap never copies Desktop/), so the rule is inert there.
+polkit.addRule(function(action, subject) {
+    if (action.id == "os.venom.Installer.pkexec.run" &&
+        subject.user == "liveuser") {
+        return polkit.Result.YES;
+    }
+});
