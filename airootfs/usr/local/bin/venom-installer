@@ -1,0 +1,1214 @@
+#!/usr/bin/env python3
+# Instalador do Venom OS — instalador gráfico próprio do Venom OS.
+#
+# Aplicativo Python/GTK4, no mesmo estilo do venom-sobre: arquivo único
+# em /usr/local/bin, executado como root via pkexec (veja
+# /usr/share/polkit-1/actions/os.venom.Installer.policy e
+# /etc/polkit-1/rules.d/49-venom-installer.rules).
+#
+# O trabalho pesado NÃO é reimplementado aqui: os pacotes são instalados
+# por /usr/local/bin/venom-pacstrap (a trava anti-Arch-puro) e a área de
+# trabalho é aplicada por /usr/local/bin/venom-apply-desktop. O restante
+# executa, passo a passo, a sequência de instalação do Venom OS:
+# partição, montagem, pacotes, identificador, fuso, teclado, idioma,
+# tabela de montagem, usuário, área de trabalho, rede, tela de login,
+# relógio, serviços, imagem de inicialização, bootloader e desmontagem.
+import os
+import re
+import subprocess
+import threading
+from collections import deque
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib, GdkPixbuf
+
+VENOM_BLUE = "#2588ff"
+VENOM_BG = "#05070a"
+TARGET = "/tmp/venom-target"
+PACSTRAP = "/usr/local/bin/venom-pacstrap"
+APPLY_DESKTOP = "/usr/local/bin/venom-apply-desktop"
+LOGO_CANDIDATES = (
+    "/usr/share/venom-installer/venom-icon.png",
+)
+DEFAULT_TIMEZONE = "America/Sao_Paulo"
+DEFAULT_LOCALE = "pt_BR.UTF-8"
+BTRFS_OPTS = "defaults,noatime,compress=zstd:1"
+BTRFS_SWAP_OPTS = "defaults,noatime"
+EFI_OPTS = "defaults,umask=0077"
+EFI_SIZE_MIB = 512
+USER_GROUPS = "users,lp,video,network,storage,wheel,audio"
+SERVICE_UNITS = (
+    "NetworkManager.service",
+    "bluetooth.service",
+    "lightdm.service",
+    "cronie.service",
+    "grub-btrfsd.service",
+    "venom-recovery-setup.service",
+    "venom-brightness-restore.service",
+    "fstrim.timer",
+)
+# Subvolumes Btrfs do sistema instalado, nesta ordem.
+SUBVOLUMES = (
+    ("@", "/"),
+    ("@home", "/home"),
+    ("@cache", "/var/cache"),
+    ("@log", "/var/log"),
+)
+SWAP_SUBVOLUME = "@swap"
+SWAP_MOUNTPOINT = "/swap"
+
+# Teclados: (rótulo, layout XKB, modelo XKB, variante XKB, keymap console).
+# O padrão é o ABNT2 brasileiro, como no sistema live.
+KEYBOARDS = (
+    ("Português (Brasil) — ABNT2", "br", "abnt2", "abnt2", "br-abnt2"),
+    ("Português (Brasil) — ABNT", "br", "abnt2", "", "br-abnt"),
+    ("Inglês (EUA)", "us", "pc105", "", "us"),
+    ("Inglês (EUA, internacional)", "us", "pc105", "intl", "us"),
+    ("Espanhol", "es", "pc105", "", "es"),
+)
+
+CSS = f"""
+window, .venom-bg {{
+  background-color: {VENOM_BG};
+  color: #f2f2f2;
+}}
+.sidebar {{
+  background-color: {VENOM_BG};
+  border-right: 1px solid alpha(#ffffff, 0.10);
+}}
+.step-label {{
+  color: alpha(#ffffff, 0.55);
+  padding: 5px 0;
+}}
+.step-label.current {{
+  color: {VENOM_BLUE};
+  font-weight: bold;
+}}
+.step-label.done {{
+  color: #f2f2f2;
+}}
+.venom-title {{
+  font-size: 26px;
+  font-weight: 800;
+}}
+.venom-accent {{
+  background-color: {VENOM_BLUE};
+  color: white;
+  font-weight: bold;
+}}
+.dim {{
+  color: alpha(#ffffff, 0.6);
+}}
+.error-text {{
+  color: #ff6b5e;
+  font-weight: bold;
+}}
+.warning-text {{
+  color: #ffb35e;
+  font-weight: bold;
+}}
+.log-view {{
+  font-family: monospace;
+  font-size: 11px;
+}}
+progressbar > trough > progress {{
+  background-color: {VENOM_BLUE};
+}}
+entry, combobox, listbox {{
+  background-color: alpha(#ffffff, 0.06);
+  color: #f2f2f2;
+}}
+"""
+
+
+class StepError(Exception):
+    """Um passo da instalação falhou; a mensagem já está em pt-BR."""
+
+    def __init__(self, step_name, detail):
+        super().__init__(f"{step_name}: {detail}")
+        self.step_name = step_name
+        self.detail = detail
+
+
+def human_size(num_bytes):
+    """Tamanho em GiB/GiB brasileiro (vírgula decimal)."""
+    gib = num_bytes / 1024 / 1024 / 1024
+    if gib >= 10:
+        return f"{gib:.0f} GB".replace(".", ",")
+    return f"{gib:.1f} GB".replace(".", ",")
+
+
+def list_disks():
+    """Discos físicos instaláveis: lista de dicts do lsblk (JSON)."""
+    out = subprocess.run(
+        ["lsblk", "-b", "-J", "-o", "NAME,PATH,SIZE,TYPE,MODEL,RM,TRAN"],
+        capture_output=True, text=True, check=True)
+    import json
+    disks = []
+    for dev in json.loads(out.stdout).get("blockdevices", []):
+        if dev.get("type") != "disk":
+            continue
+        if dev["path"].startswith("/dev/loop"):
+            continue
+        disks.append(dev)
+    return disks
+
+
+def partition_path(disk_path, number):
+    """Caminho da partição N (nvme/mmc usam o sufixo 'p')."""
+    base = os.path.basename(disk_path)
+    sep = "p" if base[-1].isdigit() else ""
+    return f"{disk_path}{sep}{number}"
+
+
+def total_ram_mib():
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) // 1024
+    return 4096
+
+
+def swapfile_size_mib():
+    """Tamanho do arquivo de troca.
+
+    Aproximação documentada: a RAM total, limitada a 4 GiB, com
+    mínimo de 512 MiB.
+    """
+    return max(512, min(total_ram_mib(), 4096))
+
+
+class Runner:
+    """Executa comandos guardando as últimas linhas de saída."""
+
+    def __init__(self, log_cb):
+        self.log_cb = log_cb
+        self.tail = deque(maxlen=40)
+
+    def _emit(self, line):
+        self.tail.append(line)
+        if self.log_cb:
+            self.log_cb(line)
+
+    def run(self, step_name, args, input_text=None, check=True):
+        self._emit("$ " + " ".join(args))
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE if input_text is not None
+            else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1)
+        if input_text is not None:
+            proc.stdin.write(input_text)
+            proc.stdin.close()
+        for line in proc.stdout:
+            self._emit(line.rstrip("\n"))
+        rc = proc.wait()
+        if check and rc != 0:
+            detail = "\n".join(list(self.tail)[-8:])
+            raise StepError(
+                step_name,
+                f"O comando {' '.join(args)} falhou (código {rc}).\n{detail}")
+        return rc
+
+    def run_best_effort(self, args):
+        try:
+            subprocess.run(args, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except Exception:
+            pass
+
+
+class InstallPlan:
+    """Tudo o que o usuário escolheu nas páginas do instalador."""
+
+    def __init__(self):
+        self.disk = None            # dict do lsblk
+        self.swap_choice = "file"   # "file" | "none"
+        self.keyboard = KEYBOARDS[0]
+        self.fullname = ""
+        self.username = ""
+        self.password = ""
+        self.hostname = "venom"
+        self.timezone = DEFAULT_TIMEZONE
+        self.locale = DEFAULT_LOCALE
+
+    @property
+    def uefi(self):
+        return os.path.exists("/sys/firmware/efi")
+
+
+class Installer:
+    """A sequência de instalação do Venom OS (passos em STEPS)."""
+
+    def __init__(self, plan, log_cb, step_cb):
+        self.plan = plan
+        self.runner = Runner(log_cb)
+        self.step_cb = step_cb      # step_cb(index, status)
+        self.efi_part = None
+        self.root_part = None
+        self.mounted = False
+
+    # -- passos ---------------------------------------------------------
+
+    def step_partition(self):
+        """partition (erase): GPT+ESP no UEFI; msdos no BIOS legado."""
+        plan = self.plan
+        disk = plan.disk["path"]
+        r = self.runner
+        # Desmonta qualquer partição desse disco que esteja montada.
+        with open("/proc/mounts", encoding="utf-8") as f:
+            for line in f:
+                src = line.split()[0]
+                if src.startswith(disk):
+                    r.run_best_effort(["umount", src])
+                    r.run_best_effort(["swapoff", src])
+        r.run("Particionamento", ["wipefs", "-a", disk])
+        if plan.uefi:
+            script = "label: gpt\n,512MiB,U\n,,L\n"
+            self.efi_part = partition_path(disk, 1)
+            self.root_part = partition_path(disk, 2)
+        else:
+            script = "label: dos\n,,83,*\n"
+            self.root_part = partition_path(disk, 1)
+        r.run("Particionamento", ["sfdisk", disk], input_text=script)
+        r.run_best_effort(["partprobe", disk])
+        r.run_best_effort(["udevadm", "settle"])
+        for part in (self.efi_part, self.root_part):
+            if part and not os.path.exists(part):
+                raise StepError(
+                    "Particionamento",
+                    f"A partição {part} não apareceu após particionar.")
+        if plan.uefi:
+            r.run("Particionamento",
+                  ["mkfs.vfat", "-F", "32", "-n", "EFI", self.efi_part])
+        r.run("Particionamento",
+              ["mkfs.btrfs", "-f", "-L", "VENOM", self.root_part])
+
+    def step_mount(self):
+        """mount: cria os subvolumes Btrfs e monta com as opções acima."""
+        plan = self.plan
+        r = self.runner
+        root = self.root_part
+        os.makedirs(TARGET, exist_ok=True)
+        # Monta o nível superior só para criar os subvolumes.
+        r.run("Montagem", ["mount", root, TARGET])
+        try:
+            for subvol, _mp in SUBVOLUMES + ((SWAP_SUBVOLUME, SWAP_MOUNTPOINT),):
+                r.run("Montagem",
+                      ["btrfs", "subvolume", "create",
+                       os.path.join(TARGET, subvol)])
+        finally:
+            r.run("Montagem", ["umount", TARGET])
+        r.run("Montagem",
+              ["mount", "-o", f"{BTRFS_OPTS},subvol=@", root, TARGET])
+        self.mounted = True
+        for subvol, mp in SUBVOLUMES[1:]:
+            dest = TARGET + mp
+            os.makedirs(dest, exist_ok=True)
+            r.run("Montagem",
+                  ["mount", "-o", f"{BTRFS_OPTS},subvol={subvol}",
+                   root, dest])
+        swap_dest = TARGET + SWAP_MOUNTPOINT
+        os.makedirs(swap_dest, exist_ok=True)
+        r.run("Montagem",
+              ["mount", "-o", f"{BTRFS_SWAP_OPTS},subvol={SWAP_SUBVOLUME}",
+               root, swap_dest])
+        if plan.uefi:
+            efi_dest = TARGET + "/boot/efi"
+            os.makedirs(efi_dest, exist_ok=True)
+            r.run("Montagem",
+                  ["mount", "-o", EFI_OPTS, self.efi_part, efi_dest])
+
+    def step_pacstrap(self):
+        """pacstrap: venom-pacstrap, sem reimplementar."""
+        self.runner.run("Instalação dos pacotes",
+                        [PACSTRAP, TARGET])
+
+    def step_machineid(self):
+        """machineid: /etc/machine-id novo para o sistema instalado."""
+        r = self.runner
+        mid = os.path.join(TARGET, "etc/machine-id")
+        if os.path.exists(mid):
+            os.unlink(mid)
+        r.run("Identificador da máquina",
+              ["systemd-machine-id-setup", f"--root={TARGET}"])
+        dbus_dir = os.path.join(TARGET, "var/lib/dbus")
+        if os.path.isdir(dbus_dir):
+            link = os.path.join(dbus_dir, "machine-id")
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink("/etc/machine-id", link)
+
+    def step_locale(self):
+        """locale: fuso horário escolhido (padrão America/Sao_Paulo)."""
+        zone = os.path.join(TARGET, "usr/share/zoneinfo", self.plan.timezone)
+        if not os.path.exists(zone):
+            raise StepError("Fuso horário",
+                            f"Fuso {self.plan.timezone} não encontrado.")
+        localtime = os.path.join(TARGET, "etc/localtime")
+        if os.path.lexists(localtime):
+            os.unlink(localtime)
+        os.symlink(f"/usr/share/zoneinfo/{self.plan.timezone}", localtime)
+
+    def step_keyboard(self):
+        """keyboard: X11 00-keyboard.conf + keymap do console."""
+        _label, layout, model, variant, keymap = self.plan.keyboard
+        lines = [
+            'Section "InputClass"',
+            '    Identifier "VENOM OS keyboard"',
+            '    MatchIsKeyboard "on"',
+            f'    Option "XkbLayout" "{layout}"',
+        ]
+        if model:
+            lines.append(f'    Option "XkbModel" "{model}"')
+        if variant:
+            lines.append(f'    Option "XkbVariant" "{variant}"')
+        lines.append("EndSection")
+        conf_dir = os.path.join(TARGET, "etc/X11/xorg.conf.d")
+        os.makedirs(conf_dir, exist_ok=True)
+        with open(os.path.join(conf_dir, "00-keyboard.conf"), "w",
+                  encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        with open(os.path.join(TARGET, "etc/vconsole.conf"), "w",
+                  encoding="utf-8") as f:
+            f.write(f"KEYMAP={keymap}\n")
+
+    def step_localecfg(self):
+        """localecfg: pt_BR.UTF-8 gerado e definido como idioma do sistema."""
+        gen_path = os.path.join(TARGET, "etc/locale.gen")
+        with open(gen_path, encoding="utf-8") as f:
+            gen = f.read()
+        wanted = f"{self.plan.locale} UTF-8"
+        if re.search(rf"^{re.escape(wanted)}\s*$", gen, re.M):
+            pass
+        elif re.search(rf"^#\s*{re.escape(wanted)}\s*$", gen, re.M):
+            gen = re.sub(rf"^#\s*{re.escape(wanted)}\s*$", wanted, gen,
+                         count=1, flags=re.M)
+        else:
+            gen = gen.rstrip("\n") + f"\n{wanted}\n"
+        with open(gen_path, "w", encoding="utf-8") as f:
+            f.write(gen)
+        self.runner.run("Idioma do sistema",
+                        ["arch-chroot", TARGET, "locale-gen"])
+        with open(os.path.join(TARGET, "etc/locale.conf"), "w",
+                  encoding="utf-8") as f:
+            f.write(f"LANG={self.plan.locale}\n")
+
+    def _uuid(self, part):
+        out = subprocess.run(["blkid", "-s", "UUID", "-o", "value", part],
+                             capture_output=True, text=True)
+        uuid = out.stdout.strip()
+        if not uuid:
+            raise StepError("Tabela de montagem",
+                            f"Não consegui ler o UUID de {part}.")
+        return uuid
+
+    def step_fstab(self):
+        """fstab: entradas dos subvolumes + arquivo de troca, se houver."""
+        plan = self.plan
+        root_uuid = self._uuid(self.root_part)
+        lines = [
+            "# /etc/fstab: static file system information.",
+            "#",
+            "# <file system> <mount point> <type> <options> <dump> <pass>",
+            "",
+        ]
+        for subvol, mp in SUBVOLUMES:
+            lines.append(
+                f"UUID={root_uuid} {mp} btrfs "
+                f"{BTRFS_OPTS},subvol={subvol} 0 0")
+        lines.append(
+            f"UUID={root_uuid} {SWAP_MOUNTPOINT} btrfs "
+            f"{BTRFS_SWAP_OPTS},subvol={SWAP_SUBVOLUME} 0 0")
+        if plan.uefi:
+            efi_uuid = self._uuid(self.efi_part)
+            lines.append(
+                f"UUID={efi_uuid} /boot/efi vfat {EFI_OPTS} 0 2")
+        if plan.swap_choice == "file":
+            size = swapfile_size_mib()
+            swapfile = TARGET + SWAP_MOUNTPOINT + "/swapfile"
+            rc = self.runner.run(
+                "Tabela de montagem",
+                ["btrfs", "filesystem", "mkswapfile",
+                 "--size", f"{size}M", swapfile],
+                check=False)
+            if rc != 0:
+                # Caminho clássico: dd + mkswap (com NOCOW via chattr +C).
+                self.runner.run(
+                    "Tabela de montagem",
+                    ["dd", "if=/dev/zero", f"of={swapfile}",
+                     "bs=1M", f"count={size}", "status=none"])
+                os.chmod(swapfile, 0o600)
+                self.runner.run_best_effort(["chattr", "+C", swapfile])
+                self.runner.run("Tabela de montagem",
+                                ["mkswap", swapfile])
+            lines.append(
+                f"{SWAP_MOUNTPOINT}/swapfile none swap defaults 0 0")
+        with open(os.path.join(TARGET, "etc/fstab"), "w",
+                  encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def step_users(self):
+        """users: hostname, usuário administrador (wheel) e senha."""
+        plan = self.plan
+        r = self.runner
+        with open(os.path.join(TARGET, "etc/hostname"), "w",
+                  encoding="utf-8") as f:
+            f.write(plan.hostname + "\n")
+        hosts_path = os.path.join(TARGET, "etc/hosts")
+        hosts = ""
+        if os.path.exists(hosts_path):
+            with open(hosts_path, encoding="utf-8") as f:
+                hosts = f.read()
+        if plan.hostname not in hosts:
+            with open(hosts_path, "a", encoding="utf-8") as f:
+                f.write(f"127.0.1.1\t{plan.hostname}\n")
+        r.run("Usuário",
+              ["arch-chroot", TARGET, "useradd", "-m",
+               "-c", plan.fullname or plan.username,
+               "-s", "/bin/bash", "-G", USER_GROUPS, plan.username])
+        r.run("Usuário",
+              ["arch-chroot", TARGET, "chpasswd"],
+              input_text=f"{plan.username}:{plan.password}\n")
+        # setRootPassword: false — a conta root fica travada.
+        r.run("Usuário",
+              ["arch-chroot", TARGET, "usermod", "-p", "!", "root"])
+        sudoers = os.path.join(TARGET, "etc/sudoers.d/10-installer")
+        os.makedirs(os.path.dirname(sudoers), exist_ok=True)
+        with open(sudoers, "w", encoding="utf-8") as f:
+            f.write("%wheel ALL=(ALL) ALL\n")
+        os.chmod(sudoers, 0o440)
+
+    def step_apply_desktop(self):
+        """área de trabalho: venom-apply-desktop, como estava."""
+        self.runner.run("Área de trabalho Venom",
+                        [APPLY_DESKTOP, TARGET])
+
+    def step_networkcfg(self):
+        """networkcfg: copia as conexões do NetworkManager da sessão live."""
+        src = "/etc/NetworkManager/system-connections"
+        dst = os.path.join(TARGET, "etc/NetworkManager/system-connections")
+        if os.path.isdir(src) and os.listdir(src):
+            os.makedirs(dst, exist_ok=True)
+            self.runner.run(
+                "Rede", ["cp", "-a", src + "/.", dst + "/"])
+
+    def step_displaymanager(self):
+        """displaymanager: LightDM com a sessão MATE (X11) como padrão.
+
+        venom-pacstrap já grava 20-venom-session.conf; este passo só
+        garante o arquivo se ele faltar (o instalador não cria
+        configuração nova aqui).
+        """
+        conf = os.path.join(
+            TARGET, "etc/lightdm/lightdm.conf.d/20-venom-session.conf")
+        if not os.path.exists(conf):
+            os.makedirs(os.path.dirname(conf), exist_ok=True)
+            with open(conf, "w", encoding="utf-8") as f:
+                f.write("[Seat:*]\nuser-session=mate\n")
+
+    def step_hwclock(self):
+        """hwclock: relógio de hardware em UTC (padrão do instalador)."""
+        with open(os.path.join(TARGET, "etc/adjtime"), "w",
+                  encoding="utf-8") as f:
+            f.write("0.000000 0 0.000000\n0\nUTC\n")
+
+    def step_services(self):
+        """serviços: ativa as unidades de SERVICE_UNITS no alvo."""
+        self.runner.run(
+            "Serviços",
+            ["systemctl", f"--root={TARGET}", "enable", *SERVICE_UNITS])
+
+    def step_mkinitcpio(self):
+        """mkinitcpio: mkinitcpio -P dentro do sistema."""
+        self.runner.run("Imagem de inicialização",
+                        ["arch-chroot", TARGET, "/usr/bin/mkinitcpio", "-P"])
+
+    def step_bootloader(self):
+        """bootloader: GRUB no UEFI (com fallback) e no BIOS, + grub.cfg."""
+        plan = self.plan
+        r = self.runner
+        if plan.uefi:
+            r.run("Carregador de inicialização",
+                  ["arch-chroot", TARGET, "grub-install",
+                   "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                   "--bootloader-id=Venom OS", "--recheck"])
+            # installEFIFallback: true — também o caminho removível.
+            r.run("Carregador de inicialização",
+                  ["arch-chroot", TARGET, "grub-install",
+                   "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                   "--removable", "--recheck"])
+        else:
+            r.run("Carregador de inicialização",
+                  ["arch-chroot", TARGET, "grub-install",
+                   "--target=i386-pc", "--recheck", plan.disk["path"]])
+        r.run("Carregador de inicialização",
+              ["arch-chroot", TARGET, "grub-mkconfig",
+               "-o", "/boot/grub/grub.cfg"])
+
+    def _release_target_holders(self):
+        """Encerra quem ainda segura o alvo antes da desmontagem.
+
+        O pacstrap deixa o gpg-agent do keyring do alvo vivo
+        (GNUPGHOME=$TARGET/etc/pacman.d/gnupg); ele segura o alvo e o
+        umount falha com "alvo ocupado" mesmo com a instalação completa
+        (provado na prova da build #127: instalação 100%, falha aos 98%).
+        """
+        gnupg_home = os.path.join(TARGET, "etc/pacman.d/gnupg")
+        if os.path.isdir(gnupg_home):
+            try:
+                subprocess.run(
+                    ["gpgconf", "--kill", "agent"],
+                    env=dict(os.environ, GNUPGHOME=gnupg_home),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=15)
+            except Exception:
+                pass
+        # Qualquer outro processo com arquivos abertos dentro do alvo.
+        self.runner.run_best_effort(["fuser", "-km", TARGET])
+
+    def cleanup(self):
+        if self.mounted:
+            self._release_target_holders()
+            self.runner.run_best_effort(["umount", "-R", TARGET])
+            self.mounted = False
+
+    # (nome exibido, método, peso na barra de progresso)
+    STEPS = (
+        ("Particionando o disco", "step_partition", 5),
+        ("Montando o sistema de arquivos", "step_mount", 3),
+        ("Instalando os pacotes do Venom OS", "step_pacstrap", 52),
+        ("Gerando o identificador da máquina", "step_machineid", 1),
+        ("Configurando o fuso horário", "step_locale", 1),
+        ("Configurando o teclado", "step_keyboard", 1),
+        ("Gerando o idioma do sistema", "step_localecfg", 4),
+        ("Gerando a tabela de montagem", "step_fstab", 3),
+        ("Criando o usuário", "step_users", 2),
+        ("Aplicando a área de trabalho Venom", "step_apply_desktop", 3),
+        ("Copiando as configurações de rede", "step_networkcfg", 1),
+        ("Configurando a tela de login", "step_displaymanager", 1),
+        ("Ajustando o relógio do sistema", "step_hwclock", 1),
+        ("Ativando os serviços", "step_services", 2),
+        ("Gerando a imagem de inicialização", "step_mkinitcpio", 10),
+        ("Instalando o carregador de inicialização", "step_bootloader", 5),
+        ("Desmontando o disco", "step_umount", 1),
+    )
+
+    def step_umount(self):
+        """umount: desmonta o alvo (o cleanup não roda duas vezes).
+
+        Libera os processos que seguram o alvo (gpg-agent do pacstrap)
+        e tenta de novo antes de declarar falha; a última tentativa é
+        preguiçosa — nesta altura o sistema já está todo instalado.
+        """
+        self._release_target_holders()
+        try:
+            self.runner.run("Desmontagem", ["umount", "-R", TARGET])
+        except StepError:
+            self._release_target_holders()
+            try:
+                self.runner.run("Desmontagem", ["umount", "-R", TARGET])
+            except StepError:
+                self.runner.run("Desmontagem",
+                                ["umount", "-R", "-l", TARGET])
+        self.mounted = False
+
+    def run_all(self):
+        total = sum(w for _n, _m, w in self.STEPS)
+        done_weight = 0
+        try:
+            for index, (name, method, weight) in enumerate(self.STEPS):
+                self.step_cb(index, "running", done_weight / total)
+                getattr(self, method)()
+                done_weight += weight
+                self.step_cb(index, "done", done_weight / total)
+        except StepError:
+            self.cleanup()
+            raise
+        except Exception as exc:  # erro inesperado também para tudo
+            self.cleanup()
+            raise StepError("Instalação", str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Interface gráfica (GTK4)
+# ---------------------------------------------------------------------------
+
+PAGE_ORDER = ("welcome", "keyboard", "disk", "user", "summary",
+              "progress", "done")
+PAGE_TITLES = {
+    "welcome": "Bem-vindo",
+    "keyboard": "Teclado",
+    "disk": "Disco",
+    "user": "Usuário",
+    "summary": "Resumo",
+    "progress": "Instalação",
+    "done": "Conclusão",
+}
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]*$")
+HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$")
+
+
+def find_logo():
+    for path in LOGO_CANDIDATES:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+class InstallerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Instalador da VENOM OS")
+        self.set_icon_name("venom")
+        self.set_default_size(980, 640)
+        self.plan = InstallPlan()
+        self.current_page = "welcome"
+        self.installing = False
+
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.set_child(root)
+
+        # --- Barra lateral: cobra prateada + passos -------------------
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sidebar.add_css_class("sidebar")
+        sidebar.set_size_request(280, -1)
+        sidebar.set_margin_top(22)
+        sidebar.set_margin_bottom(18)
+        sidebar.set_margin_start(20)
+        sidebar.set_margin_end(20)
+        logo_path = find_logo()
+        if logo_path:
+            logo = Gtk.Image.new_from_file(logo_path)
+            logo.set_pixel_size(190)
+            logo.set_halign(Gtk.Align.CENTER)
+            sidebar.append(logo)
+        else:
+            icon = Gtk.Image.new_from_icon_name("venom")
+            icon.set_pixel_size(120)
+            sidebar.append(icon)
+        side_title = Gtk.Label(label="VENOM OS")
+        side_title.set_markup(
+            '<span size="x-large" weight="bold">VENOM OS</span>')
+        side_title.set_margin_top(6)
+        sidebar.append(side_title)
+        side_sub = Gtk.Label(label="Liberdade para você")
+        side_sub.add_css_class("dim")
+        side_sub.set_margin_bottom(18)
+        sidebar.append(side_sub)
+        self.step_labels = {}
+        for page in PAGE_ORDER:
+            if page in ("progress", "done"):
+                continue
+            label = Gtk.Label(label=PAGE_TITLES[page])
+            label.set_halign(Gtk.Align.START)
+            label.add_css_class("step-label")
+            self.step_labels[page] = label
+            sidebar.append(label)
+        root.append(sidebar)
+
+        # --- Coluna principal: páginas + botões ------------------------
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        main.set_hexpand(True)
+        root.append(main)
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_vexpand(True)
+        main.append(self.stack)
+
+        self.pages = {}
+        self._build_welcome()
+        self._build_keyboard()
+        self._build_disk()
+        self._build_user()
+        self._build_summary()
+        self._build_progress()
+        self._build_done()
+        for name in PAGE_ORDER:
+            self.stack.add_named(self.pages[name], name)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        nav.set_margin_top(10)
+        nav.set_margin_bottom(14)
+        nav.set_margin_start(22)
+        nav.set_margin_end(22)
+        self.cancel_btn = Gtk.Button(label="Cancelar")
+        self.cancel_btn.connect("clicked", lambda *_: self.close())
+        nav.append(self.cancel_btn)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        nav.append(spacer)
+        self.back_btn = Gtk.Button(label="Voltar")
+        self.back_btn.connect("clicked", self._on_back)
+        nav.append(self.back_btn)
+        self.next_btn = Gtk.Button(label="Próximo")
+        self.next_btn.add_css_class("venom-accent")
+        self.next_btn.connect("clicked", self._on_next)
+        nav.append(self.next_btn)
+        main.append(nav)
+
+        self._show_page("welcome")
+
+    # -- construção das páginas ----------------------------------------
+
+    def _page_box(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(26)
+        box.set_margin_bottom(10)
+        box.set_margin_start(26)
+        box.set_margin_end(26)
+        return box
+
+    @staticmethod
+    def _title(text):
+        label = Gtk.Label(label=text)
+        label.add_css_class("venom-title")
+        label.set_halign(Gtk.Align.START)
+        return label
+
+    @staticmethod
+    def _body(text):
+        label = Gtk.Label(label=text)
+        label.set_wrap(True)
+        label.set_halign(Gtk.Align.START)
+        label.set_xalign(0)
+        return label
+
+    def _build_welcome(self):
+        box = self._page_box()
+        box.append(self._title("Bem-vindo ao Venom OS"))
+        box.append(self._body(
+            "Este instalador vai instalar o Venom OS neste computador.\n\n"
+            "Você vai escolher o teclado, o disco de instalação e criar o "
+            "seu usuário. O disco escolhido será APAGADO por completo "
+            "durante a instalação.\n\n"
+            "Fuso horário: America/Sao_Paulo · Idioma: Português (Brasil)"))
+        self.pages["welcome"] = box
+
+    def _build_keyboard(self):
+        box = self._page_box()
+        box.append(self._title("Teclado"))
+        box.append(self._body(
+            "Escolha o modelo do seu teclado. O padrão brasileiro "
+            "ABNT2 já vem selecionado."))
+        self.kb_combo = Gtk.ComboBoxText()
+        for label, *_rest in KEYBOARDS:
+            self.kb_combo.append_text(label)
+        self.kb_combo.set_active(0)
+        self.kb_combo.connect("changed", self._on_keyboard_changed)
+        box.append(self.kb_combo)
+        self.pages["keyboard"] = box
+
+    def _on_keyboard_changed(self, combo):
+        index = combo.get_active()
+        if index < 0:
+            return
+        self.plan.keyboard = KEYBOARDS[index]
+        _label, layout, model, variant, _km = self.plan.keyboard
+        args = ["setxkbmap", "-layout", layout]
+        if model:
+            args += ["-model", model]
+        if variant:
+            args += ["-variant", variant]
+        try:
+            subprocess.run(args, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        except Exception:
+            pass  # aplicar na sessão live é cortesia; o alvo é o que conta
+
+    def _build_disk(self):
+        box = self._page_box()
+        box.append(self._title("Disco de instalação"))
+        box.append(self._body(
+            "Escolha o disco onde o Venom OS será instalado. "
+            "TODOS os dados desse disco serão apagados."))
+        self.disk_list = Gtk.ListBox()
+        self.disk_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.disk_list.connect("row-selected", self._on_disk_selected)
+        self.disk_rows = {}
+        try:
+            disks = list_disks()
+        except Exception:
+            disks = []
+        if not disks:
+            empty = Gtk.Label(
+                label="Nenhum disco foi encontrado neste computador.")
+            empty.add_css_class("error-text")
+            box.append(empty)
+        for dev in disks:
+            row = Gtk.ListBoxRow()
+            text = f"{dev['path']} — {human_size(dev['size'])}"
+            model = (dev.get("model") or "").strip()
+            if model:
+                text += f" — {model}"
+            if dev.get("rm"):
+                text += " (removível)"
+            label = Gtk.Label(label=text)
+            label.set_halign(Gtk.Align.START)
+            label.set_margin_top(8)
+            label.set_margin_bottom(8)
+            label.set_margin_start(10)
+            row.set_child(label)
+            self.disk_rows[row] = dev
+            self.disk_list.append(row)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_min_content_height(150)
+        scroll.set_child(self.disk_list)
+        box.append(scroll)
+        swap_label = Gtk.Label(label="Arquivo de troca (swap)")
+        swap_label.set_halign(Gtk.Align.START)
+        box.append(swap_label)
+        self.swap_combo = Gtk.ComboBoxText()
+        self.swap_combo.append_text(
+            "Usar arquivo de troca (recomendado)")
+        self.swap_combo.append_text("Sem arquivo de troca")
+        self.swap_combo.set_active(0)
+        box.append(self.swap_combo)
+        self.disk_error = Gtk.Label()
+        self.disk_error.add_css_class("error-text")
+        self.disk_error.set_halign(Gtk.Align.START)
+        box.append(self.disk_error)
+        self.pages["disk"] = box
+
+    def _on_disk_selected(self, _listbox, row):
+        if row is not None:
+            self.plan.disk = self.disk_rows.get(row)
+            self.disk_error.set_label("")
+
+    def _build_user(self):
+        box = self._page_box()
+        box.append(self._title("Seu usuário"))
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+
+        def add_row(row, text, entry):
+            label = Gtk.Label(label=text)
+            label.set_halign(Gtk.Align.START)
+            grid.attach(label, 0, row, 1, 1)
+            entry.set_hexpand(True)
+            grid.attach(entry, 1, row, 1, 1)
+
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_placeholder_text("Seu nome completo")
+        add_row(0, "Nome completo", self.name_entry)
+        self.user_entry = Gtk.Entry()
+        self.user_entry.set_placeholder_text("ex.: carlos")
+        add_row(1, "Nome de usuário", self.user_entry)
+        self.pass_entry = Gtk.Entry()
+        self.pass_entry.set_visibility(False)
+        self.pass_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        add_row(2, "Senha", self.pass_entry)
+        self.pass2_entry = Gtk.Entry()
+        self.pass2_entry.set_visibility(False)
+        self.pass2_entry.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        add_row(3, "Confirmar senha", self.pass2_entry)
+        self.host_entry = Gtk.Entry()
+        self.host_entry.set_text("venom")
+        add_row(4, "Nome do computador", self.host_entry)
+        box.append(grid)
+        box.append(self._body(
+            "O usuário criado será administrador (grupo wheel, com sudo) "
+            "e a conta root fica travada, como no Venom OS instalado."))
+        self.user_error = Gtk.Label()
+        self.user_error.add_css_class("error-text")
+        self.user_error.set_halign(Gtk.Align.START)
+        self.user_error.set_wrap(True)
+        box.append(self.user_error)
+        self.pages["user"] = box
+
+    def _build_summary(self):
+        box = self._page_box()
+        box.append(self._title("Resumo"))
+        self.summary_label = Gtk.Label()
+        self.summary_label.set_wrap(True)
+        self.summary_label.set_halign(Gtk.Align.START)
+        self.summary_label.set_xalign(0)
+        box.append(self.summary_label)
+        warning = Gtk.Label(
+            label="Ao continuar, o disco escolhido será apagado e o "
+                  "Venom OS será instalado nele.")
+        warning.add_css_class("warning-text")
+        warning.set_wrap(True)
+        warning.set_halign(Gtk.Align.START)
+        box.append(warning)
+        self.pages["summary"] = box
+
+    def _build_progress(self):
+        box = self._page_box()
+        box.append(self._title("Instalando o Venom OS"))
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        box.append(self.progress_bar)
+        self.progress_steps = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.progress_step_labels = []
+        for name, _method, _w in Installer.STEPS:
+            label = Gtk.Label(label=f"• {name}")
+            label.set_halign(Gtk.Align.START)
+            label.add_css_class("step-label")
+            self.progress_steps.append(label)
+            self.progress_step_labels.append(label)
+        steps_scroll = Gtk.ScrolledWindow()
+        steps_scroll.set_min_content_height(170)
+        steps_scroll.set_child(self.progress_steps)
+        box.append(steps_scroll)
+        self.progress_error = Gtk.Label()
+        self.progress_error.add_css_class("error-text")
+        self.progress_error.set_wrap(True)
+        self.progress_error.set_halign(Gtk.Align.START)
+        box.append(self.progress_error)
+        expander = Gtk.Expander(label="Detalhes da instalação")
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(130)
+        self.log_view = Gtk.TextView()
+        self.log_view.add_css_class("log-view")
+        self.log_view.set_editable(False)
+        self.log_view.set_monospace(True)
+        log_scroll.set_child(self.log_view)
+        expander.set_child(log_scroll)
+        box.append(expander)
+        self.pages["progress"] = box
+
+    def _build_done(self):
+        box = self._page_box()
+        box.append(self._title("Instalação concluída"))
+        box.append(self._body(
+            "O Venom OS foi instalado com sucesso.\n\n"
+            "Retire a mídia de instalação e reinicie o computador para "
+            "começar a usar o sistema."))
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                          spacing=8)
+        reboot_btn = Gtk.Button(label="Reiniciar agora")
+        reboot_btn.add_css_class("venom-accent")
+        reboot_btn.connect(
+            "clicked",
+            lambda *_: subprocess.run(["systemctl", "reboot"]))
+        btn_box.append(reboot_btn)
+        box.append(btn_box)
+        self.pages["done"] = box
+
+    # -- navegação -------------------------------------------------------
+
+    def _show_page(self, name):
+        self.current_page = name
+        self.stack.set_visible_child_name(name)
+        order = [p for p in PAGE_ORDER if p not in ("progress", "done")]
+        for page, label in self.step_labels.items():
+            label.remove_css_class("current")
+            label.remove_css_class("done")
+            if page == name:
+                label.add_css_class("current")
+            elif order.index(page) < (order.index(name)
+                                      if name in order else len(order)):
+                label.add_css_class("done")
+        self.back_btn.set_visible(name not in ("welcome", "progress",
+                                               "done"))
+        self.cancel_btn.set_visible(name not in ("progress", "done"))
+        self.next_btn.set_visible(name not in ("progress", "done"))
+        self.next_btn.set_label(
+            "Instalar" if name == "summary" else "Próximo")
+        if name == "summary":
+            self._fill_summary()
+
+    def _fill_summary(self):
+        plan = self.plan
+        disk = plan.disk or {}
+        swap = ("Arquivo de troca"
+                if plan.swap_choice == "file" else "Nenhum")
+        mode = "UEFI" if plan.uefi else "BIOS legado"
+        self.summary_label.set_label(
+            f"Disco: {disk.get('path', '—')} "
+            f"({human_size(disk.get('size', 0))})\n"
+            f"Modo de inicialização: {mode}\n"
+            f"Sistema de arquivos: Btrfs "
+            f"(@, @home, @cache, @log, @swap)\n"
+            f"Arquivo de troca: {swap}\n"
+            f"Teclado: {plan.keyboard[0]}\n"
+            f"Usuário: {plan.username} "
+            f"({plan.fullname or plan.username})\n"
+            f"Nome do computador: {plan.hostname}\n"
+            f"Fuso horário: {plan.timezone} · Idioma: Português (Brasil)")
+
+    def _on_back(self, _btn):
+        order = [p for p in PAGE_ORDER if p not in ("progress", "done")]
+        index = order.index(self.current_page)
+        if index > 0:
+            self._show_page(order[index - 1])
+
+    def _on_next(self, _btn):
+        page = self.current_page
+        if page == "welcome":
+            self._show_page("keyboard")
+        elif page == "keyboard":
+            self._show_page("disk")
+        elif page == "disk":
+            if self.plan.disk is None:
+                self.disk_error.set_label(
+                    "Escolha um disco para continuar.")
+                return
+            self.plan.swap_choice = (
+                "file" if self.swap_combo.get_active() == 0 else "none")
+            self._show_page("user")
+        elif page == "user":
+            if not self._validate_user():
+                return
+            self._show_page("summary")
+        elif page == "summary":
+            self._confirm_and_install()
+
+    def _validate_user(self):
+        username = self.user_entry.get_text().strip()
+        password = self.pass_entry.get_text()
+        password2 = self.pass2_entry.get_text()
+        hostname = self.host_entry.get_text().strip()
+        fullname = self.name_entry.get_text().strip()
+        error = ""
+        if not USERNAME_RE.match(username):
+            error = ("Nome de usuário inválido: use letras minúsculas, "
+                     "números, '_' ou '-', começando por letra ou '_'.")
+        elif not password:
+            error = "Digite uma senha para o seu usuário."
+        elif password != password2:
+            error = "As senhas não coincidem."
+        elif not HOSTNAME_RE.match(hostname):
+            error = ("Nome do computador inválido: use letras, números "
+                     "e '-', sem começar ou terminar com '-'.")
+        self.user_error.set_label(error)
+        if error:
+            return False
+        self.plan.username = username
+        self.plan.password = password
+        self.plan.hostname = hostname
+        self.plan.fullname = fullname
+        return True
+
+    # -- instalação --------------------------------------------------------
+
+    def _confirm_and_install(self):
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text="Apagar o disco e instalar o Venom OS?",
+            secondary_text=(
+                f"Todos os dados de {self.plan.disk['path']} serão "
+                "apagados. Esta ação não pode ser desfeita."))
+        dialog.connect("response", self._on_confirm_response)
+        dialog.present()
+
+    def _on_confirm_response(self, dialog, response):
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self._start_install()
+
+    def _start_install(self):
+        self.installing = True
+        self._show_page("progress")
+        self.back_btn.set_visible(False)
+        self.cancel_btn.set_visible(False)
+        self.next_btn.set_visible(False)
+        installer = Installer(self.plan, self._log_cb, self._step_cb)
+        thread = threading.Thread(target=self._install_thread,
+                                  args=(installer,), daemon=True)
+        thread.start()
+
+    def _install_thread(self, installer):
+        try:
+            installer.run_all()
+        except StepError as exc:
+            GLib.idle_add(self._install_failed, exc)
+            return
+        GLib.idle_add(self._install_done)
+
+    def _log_cb(self, line):
+        GLib.idle_add(self._append_log, line)
+
+    def _append_log(self, line):
+        buffer = self.log_view.get_buffer()
+        buffer.insert(buffer.get_end_iter(), line + "\n")
+        end = buffer.get_end_iter()
+        self.log_view.scroll_to_iter(end, 0.0, False, 0.0, 0.0)
+        return False
+
+    def _step_cb(self, index, status, fraction):
+        GLib.idle_add(self._update_step, index, status, fraction)
+
+    def _update_step(self, index, status, fraction):
+        name = Installer.STEPS[index][0]
+        label = self.progress_step_labels[index]
+        if status == "running":
+            label.set_label(f"▶ {name}…")
+            label.remove_css_class("step-label")
+            label.add_css_class("step-label")
+            label.add_css_class("current")
+        elif status == "done":
+            label.set_label(f"✓ {name}")
+            label.remove_css_class("current")
+        self.progress_bar.set_fraction(fraction)
+        self.progress_bar.set_text(
+            f"{int(fraction * 100)}% — {name}")
+        return False
+
+    def _install_failed(self, exc):
+        self.progress_error.set_label(
+            f"A instalação parou no passo “{exc.step_name}”.\n"
+            f"{exc.detail}\n\n"
+            "O Venom OS NÃO foi instalado. Verifique os detalhes "
+            "acima e tente novamente.")
+        self.cancel_btn.set_visible(True)
+        self.cancel_btn.set_label("Fechar")
+        return False
+
+    def _install_done(self):
+        self.progress_bar.set_fraction(1.0)
+        self.progress_bar.set_text("100% — Instalação concluída")
+        self._show_page("done")
+        self.cancel_btn.set_visible(True)
+        self.cancel_btn.set_label("Fechar")
+        return False
+
+
+class InstallerApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="os.venom.Installer")
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+
+    def do_activate(self):
+        window = InstallerWindow(self)
+        window.present()
+
+
+def main():
+    if os.geteuid() != 0:
+        app = Gtk.Application(application_id="os.venom.Installer.Error")
+
+        def show_error(application):
+            dialog = Gtk.MessageDialog(
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text="O Instalador do Venom OS precisa ser executado "
+                     "como administrador (root). Abra-o pelo ícone "
+                     "“Instalar o Venom OS” da área de trabalho.")
+            dialog.connect("response",
+                           lambda d, _r: (d.destroy(), application.quit()))
+            dialog.present()
+
+        app.connect("activate", show_error)
+        app.run([])
+        return
+    app = InstallerApp()
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

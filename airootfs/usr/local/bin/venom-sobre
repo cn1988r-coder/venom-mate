@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+# "Sobre o Venom OS" — painel de informações do sistema, próprio do Venom
+# (substitui a tela genérica de informações do sistema).
+#
+# Mostra a data em que o sistema foi instalado (gravada por venom-pacstrap
+# em /etc/venom-install-date no formato AAAA-MM-DD), há quantos dias o
+# Venom OS está instalado, o uso ao vivo de memória e processador, e as
+# informações do sistema (versão, kernel, área de trabalho, arquitetura).
+# Na sessão live (sem data de instalação) a data mostra "—" e o contador
+# fica oculto.
+import datetime
+import platform
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, GLib
+
+INSTALL_DATE_FILE = "/etc/venom-install-date"
+VENOM_BLUE = "#2588ff"
+
+CSS = f"""
+.rolling-pill {{
+  background-color: {VENOM_BLUE};
+  color: white;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-weight: bold;
+}}
+.big-number {{
+  color: {VENOM_BLUE};
+  font-size: 44px;
+  font-weight: 800;
+}}
+.counter-box {{
+  background-color: alpha(@theme_fg_color, 0.07);
+  border: 1px solid alpha(@theme_fg_color, 0.12);
+  border-radius: 12px;
+  padding: 16px;
+}}
+.dim {{
+  color: alpha(@theme_fg_color, 0.6);
+}}
+progressbar > trough > progress {{
+  background-color: {VENOM_BLUE};
+}}
+"""
+
+
+def read_install_date(path=INSTALL_DATE_FILE):
+    """Lê a data de instalação (AAAA-MM-DD) ou None se não existir."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return datetime.date.fromisoformat(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def days_since(install_date, today=None):
+    """Dias completos desde a instalação (0 no dia da instalação)."""
+    today = today or datetime.date.today()
+    return (today - install_date).days
+
+
+def format_date_br(date):
+    """Data no formato brasileiro DD/MM/AAAA."""
+    return date.strftime("%d/%m/%Y")
+
+
+def read_memory():
+    """(usado_kb, total_kb) a partir de /proc/meminfo."""
+    meminfo = {}
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            meminfo[key.strip()] = int(value.split()[0])
+    total = meminfo["MemTotal"]
+    used = total - meminfo["MemAvailable"]
+    return used, total
+
+
+def read_cpu_model():
+    """Modelo do processador a partir de /proc/cpuinfo."""
+    with open("/proc/cpuinfo", encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    return "—"
+
+
+def _read_cpu_times():
+    """(idle, total) em jiffies a partir da linha 'cpu' de /proc/stat."""
+    with open("/proc/stat", encoding="utf-8") as f:
+        values = [int(x) for x in f.readline().split()[1:]]
+    idle = values[3] + values[4]  # idle + iowait
+    return idle, sum(values)
+
+
+def cpu_usage_percent(interval=0.3):
+    """Uso do processador em % medido ao longo de `interval` segundos."""
+    idle1, total1 = _read_cpu_times()
+    time.sleep(interval)
+    idle2, total2 = _read_cpu_times()
+    total_delta = total2 - total1
+    if total_delta == 0:
+        return 0.0
+    return (1.0 - (idle2 - idle1) / total_delta) * 100.0
+
+
+def _gb(kb):
+    """kB em GB com vírgula decimal (pt-BR), uma casa."""
+    return f"{kb / 1024 / 1024:.1f}".replace(".", ",")
+
+
+def _pct(value):
+    """Percentual sem casas decimais."""
+    return f"{value:.0f}%"
+
+
+class SobreWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Sobre o Venom OS")
+        self.set_icon_name("venom")
+        self.set_default_size(440, 660)
+
+        css_provider = Gtk.CssProvider()
+        css_provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), css_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.set_margin_top(24)
+        root.set_margin_bottom(18)
+        root.set_margin_start(22)
+        root.set_margin_end(22)
+        self.set_child(root)
+
+        # Cabeçalho: serpente + Venom OS + Rolling.
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        icon = Gtk.Image.new_from_icon_name("venom")
+        icon.set_pixel_size(64)
+        header.append(icon)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title = Gtk.Label(label="Venom OS")
+        title.set_markup('<span size="xx-large" weight="bold">Venom OS</span>')
+        title.set_halign(Gtk.Align.START)
+        subtitle = Gtk.Label(label="Liberdade para você")
+        subtitle.add_css_class("dim")
+        subtitle.set_halign(Gtk.Align.START)
+        rolling = Gtk.Label(label="Rolling")
+        rolling.add_css_class("rolling-pill")
+        rolling.set_halign(Gtk.Align.START)
+        title_box.append(title)
+        title_box.append(subtitle)
+        title_box.append(rolling)
+        header.append(title_box)
+        root.append(header)
+
+        # Contador: há quantos dias o Venom OS está instalado.
+        self.counter_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.counter_box.add_css_class("counter-box")
+        self.counter_box.set_margin_top(20)
+        counter_label = Gtk.Label(label="Você usa o Venom OS há")
+        counter_label.add_css_class("dim")
+        self.counter_number = Gtk.Label()
+        self.counter_number.add_css_class("big-number")
+        self.counter_sub = Gtk.Label()
+        self.counter_sub.add_css_class("dim")
+        self.counter_box.append(counter_label)
+        self.counter_box.append(self.counter_number)
+        self.counter_box.append(self.counter_sub)
+        root.append(self.counter_box)
+        self._update_counter()
+
+        # Uso do sistema ao vivo: memória e processador.
+        usage_title = Gtk.Label(label="USO DO SISTEMA")
+        usage_title.add_css_class("dim")
+        usage_title.set_halign(Gtk.Align.START)
+        usage_title.set_margin_top(16)
+        root.append(usage_title)
+
+        self.mem_label = Gtk.Label()
+        self.mem_label.set_halign(Gtk.Align.START)
+        self.mem_bar = Gtk.ProgressBar()
+        self.mem_pct = Gtk.Label()
+        self.mem_pct.add_css_class("dim")
+        self.mem_pct.set_halign(Gtk.Align.START)
+        root.append(self._usage_row(
+            "Memória", self.mem_label, self.mem_bar, self.mem_pct))
+
+        self.cpu_label = Gtk.Label()
+        self.cpu_label.set_halign(Gtk.Align.START)
+        self.cpu_bar = Gtk.ProgressBar()
+        self.cpu_pct = Gtk.Label()
+        self.cpu_pct.add_css_class("dim")
+        self.cpu_pct.set_halign(Gtk.Align.START)
+        self._cpu_last = _read_cpu_times()
+        self._cpu_last_time = time.monotonic()
+        root.append(self._usage_row(
+            "Processador", self.cpu_label, self.cpu_bar, self.cpu_pct))
+
+        # Informações do sistema.
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        info.set_margin_top(14)
+        root.append(info)
+        install_date = read_install_date()
+        rows = [
+            ("Instalado em",
+             format_date_br(install_date) if install_date else "—"),
+            ("Versão", "Rolling"),
+            ("Kernel", f"Linux {platform.uname().release}"),
+            ("Área de trabalho", "MATE"),
+            ("Arquitetura", platform.machine()),
+        ]
+        for i, (name, value) in enumerate(rows):
+            self._info_row(info, name, value)
+            if i < len(rows) - 1:
+                parent_sep = Gtk.Separator(
+                    orientation=Gtk.Orientation.HORIZONTAL)
+                info.append(parent_sep)
+
+        footer = Gtk.Label(label="Sobre o Venom OS")
+        footer.add_css_class("dim")
+        footer.set_margin_top(12)
+        root.append(footer)
+
+        self.refresh_usage()
+        GLib.timeout_add_seconds(2, self.refresh_usage)
+
+    @staticmethod
+    def _usage_row(title, value_label, bar, pct_label):
+        """Uma seção de uso: título + valor, barra, percentual."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        box.set_margin_top(8)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        name = Gtk.Label(label=title)
+        name.set_halign(Gtk.Align.START)
+        value_label.set_halign(Gtk.Align.END)
+        value_label.set_hexpand(True)
+        top.append(name)
+        top.append(value_label)
+        box.append(top)
+        box.append(bar)
+        box.append(pct_label)
+        return box
+
+    @staticmethod
+    def _info_row(parent, name, value):
+        """Uma linha 'rótulo — valor' (o separador vai entre as linhas)."""
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        row.set_margin_top(9)
+        row.set_margin_bottom(9)
+        label = Gtk.Label(label=name)
+        label.add_css_class("dim")
+        label.set_halign(Gtk.Align.START)
+        val = Gtk.Label(label=value)
+        val.set_markup(f"<b>{value}</b>")
+        val.set_halign(Gtk.Align.END)
+        val.set_hexpand(True)
+        row.append(label)
+        row.append(val)
+        parent.append(row)
+
+    def _update_counter(self):
+        install_date = read_install_date()
+        if install_date is None:
+            self.counter_box.set_visible(False)
+            return
+        days = days_since(install_date)
+        if days <= 0:
+            self.counter_number.set_label("Hoje")
+            self.counter_sub.set_label("primeiro dia com o Venom OS")
+        else:
+            self.counter_number.set_label(str(days))
+            self.counter_sub.set_label("dia" if days == 1 else "dias")
+
+    def refresh_usage(self):
+        """Atualiza as barras de memória e processador com valores ao vivo."""
+        used_kb, total_kb = read_memory()
+        frac = used_kb / total_kb if total_kb else 0.0
+        self.mem_label.set_label(f"{_gb(used_kb)} GB de {_gb(total_kb)} GB")
+        self.mem_bar.set_fraction(frac)
+        self.mem_pct.set_label(f"{_pct(frac * 100)} em uso")
+
+        self.cpu_label.set_label(read_cpu_model())
+        idle, total = _read_cpu_times()
+        now = time.monotonic()
+        total_delta = total - self._cpu_last[1]
+        idle_delta = idle - self._cpu_last[0]
+        elapsed = now - self._cpu_last_time
+        if total_delta > 0 and elapsed > 0:
+            usage = (1.0 - idle_delta / total_delta) * 100.0
+            self.cpu_bar.set_fraction(max(0.0, min(1.0, usage / 100.0)))
+            self.cpu_pct.set_label(f"{_pct(usage)} em uso")
+        self._cpu_last = (idle, total)
+        self._cpu_last_time = now
+        return True  # mantém o timer rodando
+
+
+class SobreApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="os.venom.Sobre")
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+
+    def do_activate(self):
+        window = SobreWindow(self)
+        window.present()
+
+
+def main():
+    app = SobreApp()
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# venom-install — install apps from the Venom repository (terminal only).
+#
+# Usage: venom-install <app> [<app> ...]
+# Uses the separate Venom pacman config, so the main system config
+# (/etc/pacman.conf, Arch Linux only) is never involved. Dependencies are
+# resolved from the Arch repos when needed. This installs apps; it never
+# updates the system (for that, run `pacman -Syu` — a separate command).
+set -Eeuo pipefail
+
+CONFIG="/etc/pacman-venom.conf"
+
+if (( $# == 0 )); then
+  echo "Uso: venom-install <app> [<app> ...]" >&2
+  exit 1
+fi
+if [[ ! -r "$CONFIG" ]]; then
+  echo "venom-install: $CONFIG is missing" >&2
+  exit 1
+fi
+
+echo "Sincronizando o repositório Venom..."
+sudo pacman --config "$CONFIG" -Sy
+
+mapfile -t venom_pkgs < <(pacman --config "$CONFIG" -Sl venom | awk '{print $2}')
+for pkg in "$@"; do
+  if ! printf '%s\n' "${venom_pkgs[@]}" | grep -qx "$pkg"; then
+    echo "venom-install: $pkg não está no repositório Venom" >&2
+    exit 1
+  fi
+done
+
+sudo pacman --config "$CONFIG" -S --noconfirm "$@"
+echo "Instalado do repositório Venom: $*"

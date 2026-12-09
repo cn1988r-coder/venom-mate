@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# venom-wallpaper — Venom OS session-start wallpaper hook (MATE edition).
+#
+# Runs at session start (XDG autostart, /etc/xdg/autostart/
+# venom-wallpaper.desktop) for every user, live and installed. The
+# Venom wallpaper is already the system DEFAULT (org.mate.background
+# in /etc/dconf/db/local.d/00-venom-mate), so on a fresh account Caja
+# shows the serpent with no help from this hook. The hook exists for
+# parity with the XFCE edition's session-start guarantee: it re-asserts
+# the same values in the USER's settings at every login, so an account
+# whose background was reset to the MATE stock default (or left empty
+# by an older profile) gets the serpent back.
+#
+# It must NEVER block or break the session: every failure exits 0
+# silently, and the dconf system default covers a hook failure.
+# Idempotent: re-running sets the same values again.
+sleep 3 || true
+command -v gsettings >/dev/null 2>&1 || exit 0
+[[ -n ${DISPLAY:-} ]] || exit 0
+[[ -f /usr/share/backgrounds/venom/venom-wallpaper.png ]] || exit 0
+gsettings set org.mate.background picture-filename /usr/share/backgrounds/venom/venom-wallpaper.png 2>/dev/null || exit 0
+gsettings set org.mate.background picture-options zoom 2>/dev/null || true
+gsettings set org.mate.background primary-color '#000000' 2>/dev/null || true
+exit 0

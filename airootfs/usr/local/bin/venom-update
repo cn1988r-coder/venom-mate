@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# venom-update — update ONLY the apps from the Venom repository.
+#
+# System updates are a completely separate command: `pacman -Syu`
+# updates the system from Arch Linux only and never touches the Venom
+# repo. This command never updates the system: it syncs the repo lists,
+# finds the installed packages that have a newer version in [venom],
+# and upgrades only those.
+set -Eeuo pipefail
+
+CONFIG="/etc/pacman-venom.conf"
+
+if [[ ! -r "$CONFIG" ]]; then
+  echo "venom-update: $CONFIG is missing" >&2
+  exit 1
+fi
+
+echo "Sincronizando o repositório Venom..."
+sudo pacman --config "$CONFIG" -Sy
+
+mapfile -t upgradable < <(pacman --config "$CONFIG" -Qqu || true)
+
+# Locale-safe repo filter: list the [venom] repo's packages ONCE with
+# `pacman -Sl venom`. Its output is positional ("repo name version"),
+# identical in every language. NEVER parse `pacman -Si` labels here:
+# "Repository"/"Version" are translated (pt-BR prints "Repositório"/
+# "Versão"), which silently matched nothing and hid every update.
+declare -A venom_avail=()
+while read -r _repo _name _version _rest; do
+  venom_avail["$_name"]="$_version"
+done < <(pacman --config "$CONFIG" -Sl venom)
+
+to_update=()
+for pkg in "${upgradable[@]}"; do
+  if [[ -v venom_avail["$pkg"] ]]; then
+    to_update+=("$pkg")
+  fi
+done
+
+if (( ${#to_update[@]} == 0 )); then
+  echo "Nenhuma atualização do Venom."
+  exit 0
+fi
+
+echo "Atualizando do repositório Venom: ${to_update[*]}"
+sudo pacman --config "$CONFIG" -S --noconfirm "${to_update[@]}"
+echo "Apps do Venom atualizados."

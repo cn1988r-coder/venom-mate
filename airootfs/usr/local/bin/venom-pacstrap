@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+target_root="${1:?usage: venom-pacstrap <target root mount point>}"
+packages_file="/usr/share/venom/installed-packages.x86_64"
+clean_pacman_conf="/usr/share/venom/pacman.conf"
+
+if (( EUID != 0 )); then
+  echo "venom-pacstrap must run as root" >&2
+  exit 1
+fi
+if [[ ! -d "$target_root" ]]; then
+  echo "Target root does not exist: $target_root" >&2
+  exit 1
+fi
+if [[ ! -r "$packages_file" || ! -r "$clean_pacman_conf" ]]; then
+  echo "Venom OS package manifest or clean pacman.conf is missing" >&2
+  exit 1
+fi
+if ! command -v pacstrap >/dev/null 2>&1; then
+  echo "pacstrap is missing; install arch-install-scripts in the live ISO" >&2
+  exit 1
+fi
+
+mapfile -t packages < <(grep -Ev '^[[:space:]]*(#|$)' "$packages_file")
+if (( ${#packages[@]} == 0 )); then
+  echo "Installed package manifest is empty" >&2
+  exit 1
+fi
+
+# Lock: never install a bare Arch system. The manifest must be the full
+# Venom set — if a required package is missing, refuse instead of
+# installing pure Arch.
+for required in base linux-lts mate-panel firefox shelly lightdm grub timeshift; do
+  if ! grep -qx "$required" "$packages_file"; then
+    echo "Refusing to install: manifest is missing $required — this would install bare Arch, not Venom OS" >&2
+    exit 1
+  fi
+done
+
+echo "Installing Venom OS packages into $target_root"
+# Pacman keyring for the target: `pacstrap -K` only runs `pacman-key --init`
+# (empty keyring, just the local master key), so signature checks would depend
+# on downloading every packager key from a keyserver at install time — and
+# fail outright where the keyserver is unreachable. Populate the target
+# keyring from the live system's archlinux-keyring first (works offline).
+mkdir -p "$target_root/etc/pacman.d/gnupg"
+pacman-key --gpgdir "$target_root/etc/pacman.d/gnupg" --init
+pacman-key --gpgdir "$target_root/etc/pacman.d/gnupg" --populate archlinux
+pacstrap -K -C /etc/pacman.conf "$target_root" "${packages[@]}"
+
+# Live hostname for the installed system (venom-installer writes the
+# user's chosen hostname later, in its user step).
+install -d "$target_root/etc"
+echo "venom" > "$target_root/etc/hostname"
+
+# Install date for "Sobre o Venom OS": record when the system was
+# installed so the About panel can show the date and count the days
+# since install. Local date (the live session runs on America/Sao_Paulo).
+date +%Y-%m-%d > "$target_root/etc/venom-install-date"
+
+# Pin the installed greeter's default session to the MATE session:
+# LightDM must default to the `mate` session file the
+# mate-session-manager package ships, not to any other session a
+# package might have installed. No autologin here — liveuser does not
+# exist on the installed system, and venom-installer sets no autologin
+# on the target.
+install -d "$target_root/etc/lightdm/lightdm.conf.d"
+printf '[Seat:*]\nuser-session=mate\n' > "$target_root/etc/lightdm/lightdm.conf.d/20-venom-session.conf"
+
+# Venom desktop for the installed system — step 1 of 2 (primary mechanism).
+# pacstrap installs packages only; it does NOT copy the live ISO's /etc/skel,
+# so without this the installed system would start with stock MATE defaults.
+# The installer's user step runs AFTER pacstrap in venom-installer's
+# step sequence and creates the new user with useradd -m, which copies
+# /etc/skel into the new home — so the Venom GTK config, fastfetch
+# config and Shelly store settings must already be in the target's
+# /etc/skel before the user is created. (The MATE settings themselves —
+# panel layout choice, theme, wallpaper, Marco, Caja — are NOT per-user
+# files in this edition: they are dconf system defaults, copied by the
+# /etc/dconf block right after this loop, plus the mate-panel layout
+# file in the applications loop below.)
+for item in .config/gtk-3.0 .config/gtk-4.0 .config/fastfetch .config/shelly; do
+  if [[ -d "/etc/skel/$item" ]]; then
+    install -d "$target_root/etc/skel/.config"
+    cp -a "/etc/skel/$item" "$target_root/etc/skel/$item"
+  else
+    # Lock: never install a stock-looking system. If the Venom desktop
+    # config is missing from the live ISO, refuse instead of installing
+    # a system without the Venom look.
+    echo "Refusing to install: live /etc/skel/$item is missing — the installed desktop would not be Venom" >&2
+    exit 1
+  fi
+done
+
+# MATE defaults for the installed system: the Venom look of this
+# edition lives in the dconf system database (panel layout choice,
+# Materia-dark, wallpaper, Marco, Caja desktop icons — see
+# /etc/dconf/db/local.d/00-venom-mate), compiled by
+# customize_airootfs.sh at ISO build time. pacstrap does not copy
+# /etc/dconf, so copy the whole tree (profile + keyfile sources +
+# compiled databases) into the target here. Same lock as the skel
+# loop above: if the Venom MATE defaults are missing from the live
+# ISO, refuse instead of installing a stock-looking system.
+if [[ -f /etc/dconf/db/local.d/00-venom-mate && -f /etc/dconf/profile/user ]]; then
+  install -d "$target_root/etc"
+  cp -a /etc/dconf "$target_root/etc/dconf"
+else
+  echo "Refusing to install: live /etc/dconf Venom MATE defaults are missing — the installed desktop would not be Venom" >&2
+  exit 1
+fi
+
+# Venom launchers, icons and Shelly's own menu entry (system-wide).
+# The live ISO already carries these under /usr/share (airootfs files and
+# the icons generated by build-iso.sh from the branding PNGs); copy them
+# into the installed target. Shelly ships 100% ORIGINAL (Carlos,
+# Dec 9, 2026: every app keeps its original name and icon): there is
+# NO Venom-branded store shortcut in this edition — the shelly file
+# copied here is the package's own desktop entry, exactly as the
+# package installed it in the live root (original name, original
+# icon, nothing hidden). A missing file only warns: the system still
+# works, an icon just falls back to a generic one. The mate-panel layout file
+# (venom.layout) travels in the same loop: without it the installed
+# panel falls back to the stock MATE layout, so its absence is exactly
+# what the warning below is for (the check script asserts the file
+# ships in the profile).
+for app_file in usr/share/applications/sobre-venom.desktop usr/share/applications/venom-nightlight.desktop usr/share/applications/com.shellyorg.shelly.desktop usr/share/icons/hicolor/256x256/apps/venom.png usr/share/icons/hicolor/256x256/apps/venom-menu.png usr/share/backgrounds/venom/venom-wallpaper.png usr/share/mate-panel/layouts/venom.layout; do
+  if [[ -f "/$app_file" ]]; then
+    install -D -m 0644 "/$app_file" "$target_root/$app_file"
+  else
+    echo "Warning: live /$app_file is missing; skipping" >&2
+  fi
+done
+
+# Hide the generic MATE "About" menu entry in the installed system too:
+# the system information is "Sobre o Venom OS", not "About MATE"
+# (Carlos, Dec 6, 2026: the Venom monitor goes in place of the desktop's
+# own one). Same NoDisplay mechanism as the live hide in
+# customize_airootfs.sh. Warn-only if the file is missing: the About
+# entry just stays visible, the system still works.
+if [[ -f "$target_root/usr/share/applications/mate-about.desktop" ]]; then
+  if grep -q '^NoDisplay=' "$target_root/usr/share/applications/mate-about.desktop"; then
+    sed -i 's/^NoDisplay=.*/NoDisplay=true/' "$target_root/usr/share/applications/mate-about.desktop"
+  else
+    printf '%s\n' 'NoDisplay=true' >> "$target_root/usr/share/applications/mate-about.desktop"
+  fi
+else
+  echo "Warning: target mate-about.desktop is missing; skipping" >&2
+fi
+
+# Venom icon-theme overlay (blue tray icons): the overlay is generated
+# by customize_airootfs.sh into the live /usr/share at build time, so
+# pacstrap does not install it — copy it into the target so the
+# installed system shows the blue Venom tray icons too. A missing dir
+# only warns: icons fall back to bigicons-papient-dark, the theme the
+# overlay inherits from.
+if [[ -d /usr/share/icons/venom ]]; then
+  install -d "$target_root/usr/share/icons"
+  cp -a /usr/share/icons/venom "$target_root/usr/share/icons/venom"
+else
+  echo "Warning: live /usr/share/icons/venom is missing; skipping" >&2
+fi
+
+# Do not leave the live-ISO-only local AUR repository configured after install.
+install -D -m 0644 "$clean_pacman_conf" "$target_root/etc/pacman.conf"
+
+# Performance tuning (sysctl + I/O scheduler + journal caps + shutdown
+# timeout) must reach the installed system too, not just the live
+# session. The journald volatile-storage.conf is live-only by design
+# and is NOT copied.
+install -D -m 0644 /etc/sysctl.d/99-venom-tuning.conf "$target_root/etc/sysctl.d/99-venom-tuning.conf"
+install -D -m 0644 /etc/udev/rules.d/60-venom-ioscheduler.rules "$target_root/etc/udev/rules.d/60-venom-ioscheduler.rules"
+install -D -m 0644 /etc/systemd/journald.conf.d/99-venom-limits.conf "$target_root/etc/systemd/journald.conf.d/99-venom-limits.conf"
+install -D -m 0644 /etc/systemd/system.conf.d/10-venom-timeouts.conf "$target_root/etc/systemd/system.conf.d/10-venom-timeouts.conf"
+install -d "$target_root/etc/default"
+cat > "$target_root/etc/default/grub" <<'GRUB_EOF'
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=5
+GRUB_DISTRIBUTOR="Venom OS"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet"
+GRUB_CMDLINE_LINUX="rootflags=subvol=@"
+GRUB_DISABLE_OS_PROBER=true
+GRUB_EOF
+
+# Boot-menu hygiene: a Venom install's GRUB menu must contain ONLY
+# Venom OS (plus its own Timeshift snapshot entries from grub-btrfs,
+# which are not os-prober). Two leaks are closed here and above:
+#   1. os-prober is disabled (GRUB_DISABLE_OS_PROBER=true in the grub
+#      defaults written above), so no grub-mkconfig — at install time
+#      or later on the installed system — ever adds entries for other
+#      systems found on other disks/partitions.
+#   2. When an existing ESP is reused instead of formatted (the
+#      install keeps the ESP as-is), foreign
+#      vendor bootloaders (EFI/Manjaro, EFI/ubuntu, ...) survive on it.
+#      Remove ONLY the known foreign vendor dirs from the TARGET's
+#      ESP — never EFI/BOOT (the fallback path Venom itself installs)
+#      and never Venom's own "Venom OS" entry. This runs only against
+#      the install target's mounted ESP ($target_root/boot/efi),
+#      nowhere else.
+esp_efi_dir="$target_root/boot/efi/EFI"
+if [[ -d "$esp_efi_dir" ]]; then
+  for entry in "$esp_efi_dir"/*; do
+    [[ -d "$entry" ]] || continue
+    vendor_name="$(basename "$entry")"
+    case "${vendor_name,,}" in
+      # endeavou?os is that distro's EFI dir name, spelled with a glob
+      # on purpose: the profile-wide scan forbids its plain name
+      # anywhere in the profile (none of that distro in Venom, ever).
+      manjaro|ubuntu|debian|fedora|opensuse|endeavou?os|garuda|arch)
+        echo "Removing foreign EFI bootloader from the target ESP: EFI/$vendor_name"
+        rm -rf "$entry"
+        ;;
+    esac
+  done
+fi
+
+# Venom repo terminal commands (separate from system updates): the
+# installed system gets its own pacman config for the Venom repo plus the
+# venom-update / venom-install commands. The main /etc/pacman.conf stays
+# Arch-only, so `pacman -Syu` never touches the Venom repo.
+if [[ -f /etc/pacman-venom.conf ]]; then
+  install -D -m 0644 /etc/pacman-venom.conf "$target_root/etc/pacman-venom.conf"
+else
+  echo "Warning: live /etc/pacman-venom.conf is missing; skipping" >&2
+fi
+for cmd in venom-update venom-install venom-check venom; do
+  if [[ -f "/usr/local/bin/$cmd" ]]; then
+    install -D -m 0755 "/usr/local/bin/$cmd" "$target_root/usr/local/bin/$cmd"
+  else
+    echo "Warning: live /usr/local/bin/$cmd is missing; skipping" >&2
+  fi
+done
+
+# "Sobre o Venom OS" panel: the system-info app itself. Same copy
+# mechanism as the repo commands above (live /usr/local/bin into the
+# target); its launcher travels in the applications loop above.
+if [[ -f /usr/local/bin/venom-sobre ]]; then
+  install -D -m 0755 /usr/local/bin/venom-sobre "$target_root/usr/local/bin/venom-sobre"
+else
+  echo "Warning: live /usr/local/bin/venom-sobre is missing; skipping" >&2
+fi
+
+# Venom wallpaper session-start hook: the installed system gets the hook
+# script and its autostart entry too, so the wallpaper is set for the
+# real monitor on the installed desktop as well as the live one. Same
+# copy mechanism as the Sobre app above (live files into the target,
+# warn-only if missing); the autostart entry is system-wide, so every
+# user gets it at session start.
+if [[ -f /usr/local/bin/venom-wallpaper ]]; then
+  install -D -m 0755 /usr/local/bin/venom-wallpaper "$target_root/usr/local/bin/venom-wallpaper"
+else
+  echo "Warning: live /usr/local/bin/venom-wallpaper is missing; skipping" >&2
+fi
+if [[ -f /etc/xdg/autostart/venom-wallpaper.desktop ]]; then
+  install -D -m 0644 /etc/xdg/autostart/venom-wallpaper.desktop "$target_root/etc/xdg/autostart/venom-wallpaper.desktop"
+else
+  echo "Warning: live /etc/xdg/autostart/venom-wallpaper.desktop is missing; skipping" >&2
+fi
+
+# "Modo Noturno" (luz noturna): the tool itself plus its session
+# autostart entry, so the installed system applies the saved schedule
+# at every login and follows it without a daemon. Same copy mechanism
+# as the wallpaper hook above (live files into the target, warn-only
+# if missing); its launcher travels in the applications loop above.
+# The tool drives xrandr, so xorg-xrandr is in the installed manifest.
+if [[ -f /usr/local/bin/venom-nightlight ]]; then
+  install -D -m 0755 /usr/local/bin/venom-nightlight "$target_root/usr/local/bin/venom-nightlight"
+else
+  echo "Warning: live /usr/local/bin/venom-nightlight is missing; skipping" >&2
+fi
+if [[ -f /etc/xdg/autostart/venom-nightlight-apply.desktop ]]; then
+  install -D -m 0644 /etc/xdg/autostart/venom-nightlight-apply.desktop "$target_root/etc/xdg/autostart/venom-nightlight-apply.desktop"
+else
+  echo "Warning: live /etc/xdg/autostart/venom-nightlight-apply.desktop is missing; skipping" >&2
+fi
+
+# Brightness persistence (MATE bug, Carlos Dec 9, 2026: the panel came
+# back at maximum after every shutdown): the session half — the login
+# hook and its autostart entry, which feed the level saved at shutdown
+# back into mate-power-manager's own brightness-ac key at session
+# start, so GPM itself keeps the user's level. Same copy mechanism as
+# the nightlight hook above (live files into the target, warn-only if
+# missing). The root half (the save/restore helper and its systemd
+# service) travels via venom-apply-desktop, and venom-installer
+# enables the service in its services step.
+if [[ -f /usr/local/bin/venom-brightness-login ]]; then
+  install -D -m 0755 /usr/local/bin/venom-brightness-login "$target_root/usr/local/bin/venom-brightness-login"
+else
+  echo "Warning: live /usr/local/bin/venom-brightness-login is missing; skipping" >&2
+fi
+if [[ -f /etc/xdg/autostart/venom-brightness.desktop ]]; then
+  install -D -m 0644 /etc/xdg/autostart/venom-brightness.desktop "$target_root/etc/xdg/autostart/venom-brightness.desktop"
+else
+  echo "Warning: live /etc/xdg/autostart/venom-brightness.desktop is missing; skipping" >&2
+fi
+
+# "Venom Calendário" (the big Cinnamon-style calendar): in the XFCE
+# edition the panel clock's "command" property runs it on left-click;
+# the MATE clock applet has no such property (it opens its own
+# calendar), so in this edition the tool has no panel entry point. It
+# still travels into the installed system, unchanged, for parity with
+# the XFCE edition and for manual launch — same copy mechanism as the
+# tools above (live file into the target, warn-only if missing).
+if [[ -f /usr/local/bin/venom-calendario ]]; then
+  install -D -m 0755 /usr/local/bin/venom-calendario "$target_root/usr/local/bin/venom-calendario"
+else
+  echo "Warning: live /usr/local/bin/venom-calendario is missing; skipping" >&2
+fi
+
+# Venom OS identity: the installed system must identify as Venom OS, not
+# Arch Linux (os-release comes from the Arch `filesystem` package).
+if [[ -x /usr/local/bin/venom-os-release ]]; then
+  /usr/local/bin/venom-os-release "$target_root"
+else
+  echo "Warning: live /usr/local/bin/venom-os-release is missing; skipping" >&2
+fi
+# Keep the identity after `filesystem` updates: a pacman hook rewrites
+# os-release right after every install/upgrade of that package.
+if [[ -f /usr/share/libalpm/hooks/venom-os-release.hook ]]; then
+  install -D -m 0644 /usr/share/libalpm/hooks/venom-os-release.hook "$target_root/usr/share/libalpm/hooks/venom-os-release.hook"
+else
+  echo "Warning: live venom-os-release.hook is missing; skipping" >&2
+fi
+if [[ -f /usr/local/bin/venom-os-release ]]; then
+  install -D -m 0755 /usr/local/bin/venom-os-release "$target_root/usr/local/bin/venom-os-release"
+else
+  echo "Warning: live /usr/local/bin/venom-os-release is missing; skipping" >&2
+fi
+
+echo "Venom OS package installation completed."

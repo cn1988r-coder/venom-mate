@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+# "Modo Noturno" do Venom OS — luz noturna própria para o XFCE.
+#
+# No GNOME o modo noturno não é um aplicativo separado: é o plugin de cor
+# do gnome-settings-daemon (gsd-color) ajustando o gama pelo compositor
+# (Mutter). O XFCE não tem esse serviço, então o Venom aplica a
+# temperatura de cor pelo gama do XRandR — a mesma técnica do Redshift:
+# `xrandr --output <saída> --gamma R:G:B` em cada monitor conectado.
+#
+# O modelo de configurações espelha o do GNOME opção por opção:
+# temperatura (padrão 4000 K) e três modos de horário — Desligado (só o
+# botão liga/desliga), Manual (das X às Y) e Automático (do pôr do sol
+# ao nascer do sol). O modo automático calcula o nascer/pôr do sol no
+# próprio aparelho, pela latitude/longitude, com o algoritmo solar
+# padrão — sem rede e sem GeoClue.
+#
+# Modos de uso:
+#   venom-nightlight           abre a janela de configurações
+#   venom-nightlight --apply   aplica a configuração salva e sai
+#                              (usado em testes e pelo modo --watch)
+#   venom-nightlight --watch   aplica e confere o horário a cada 5
+#                              minutos (iniciado pela entrada de
+#                              autostart da sessão; instância única)
+#
+# As configurações ficam em ~/.config/venom/nightlight.conf (chave=valor).
+# As funções de temperatura, horário, sol e configuração não importam
+# GTK: podem ser importadas e testadas sem uma sessão gráfica.
+import fcntl
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+VENOM_BLUE = "#2588ff"
+VENOM_BG = "#05070a"
+ICON_PATH = "/usr/share/venom-installer/venom-icon.png"
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "venom")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "nightlight.conf")
+LOCK_FILE = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR")
+    or os.path.join(os.path.expanduser("~/.cache"), "venom"),
+    "nightlight-watch.lock")
+
+# Padrões iguais aos do GNOME: 4000 K e, no modo automático, a
+# localização de São Paulo (o usuário troca pelas coordenadas dele).
+# Desligado por padrão: quem liga é o usuário, como no GNOME.
+DEFAULTS = {
+    "enabled": False,
+    "temperature": 4000,
+    "mode": "off",  # "off" (sem horário), "manual" (horários) ou "auto" (sol)
+    "start": "19:00",
+    "end": "07:00",
+    "latitude": -23.55,   # São Paulo
+    "longitude": -46.63,  # São Paulo
+}
+
+TEMP_MIN = 2700
+TEMP_MAX = 6500
+WATCH_INTERVAL_SECONDS = 300  # confere o horário a cada 5 minutos
+
+
+# ---------------------------------------------------------------------------
+# Temperatura de cor
+# ---------------------------------------------------------------------------
+
+def kelvin_to_rgb(kelvin):
+    """Temperatura (K) -> (r, g, b) em 0.0–1.0 para o gama do xrandr.
+
+    Aproximação padrão de Tanner Helland (a mesma família de tabelas que
+    o Redshift usa). 6500 K é o neutro: gama 1.0:1.0:1.0, tela sem
+    alteração — temperaturas acima disso também são neutras aqui.
+    """
+    if kelvin >= TEMP_MAX:
+        return (1.0, 1.0, 1.0)
+    kelvin = max(1000, kelvin)
+    temp = kelvin / 100.0
+
+    if temp <= 66:
+        red = 255.0
+    else:
+        red = 329.698727446 * ((temp - 60) ** -0.1332047592)
+
+    if temp <= 66:
+        green = 99.4708025861 * math.log(temp) - 161.1195681661
+    else:
+        green = 288.1221695283 * ((temp - 60) ** -0.0755148492)
+
+    if temp >= 66:
+        blue = 255.0
+    elif temp <= 19:
+        blue = 0.0
+    else:
+        blue = 138.5177312231 * math.log(temp - 10) - 305.0447927307
+
+    return (_clamp01(red / 255.0), _clamp01(green / 255.0),
+            _clamp01(blue / 255.0))
+
+
+def _clamp01(value):
+    return max(0.0, min(1.0, value))
+
+
+# ---------------------------------------------------------------------------
+# Horário (janela do modo manual)
+# ---------------------------------------------------------------------------
+
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def parse_time(text):
+    """"19:00" -> minutos desde a meia-noite, ou None se inválido."""
+    match = _TIME_RE.match((text or "").strip())
+    if not match:
+        return None
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if hours > 23 or minutes > 59:
+        return None
+    return hours * 60 + minutes
+
+
+def format_time(minutes):
+    """Minutos desde a meia-noite -> "19:00"."""
+    minutes = int(round(minutes)) % (24 * 60)
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def in_window(now_minutes, start_minutes, end_minutes):
+    """True se `now` está dentro da janela [início, fim).
+
+    A janela pode cruzar a meia-noite (ex.: 19:00–07:00): nesses casos
+    vale "depois do início OU antes do fim". Início igual ao fim é a
+    janela do dia inteiro.
+    """
+    if start_minutes == end_minutes:
+        return True
+    if start_minutes < end_minutes:
+        return start_minutes <= now_minutes < end_minutes
+    return now_minutes >= start_minutes or now_minutes < end_minutes
+
+
+# ---------------------------------------------------------------------------
+# Nascer/pôr do sol (modo automático) — cálculo offline
+# ---------------------------------------------------------------------------
+
+def _utc_offset_minutes(day):
+    """Diferença do fuso local para UTC, em minutos, naquele dia."""
+    local_midnight = datetime(day.year, day.month, day.day)
+    offset = local_midnight.astimezone().utcoffset()
+    return offset.total_seconds() / 60.0 if offset else 0.0
+
+
+def _sun_event(day_of_year, lng_hour, latitude, sunrise):
+    """Hora UTC (decimal) do nascer/pôr do sol, ou None se o sol não
+    nasce ou não se põe naquele dia (dia/noite polar)."""
+    # Hora aproximada do evento, em dias do ano fracionários.
+    approx_hour = 6 if sunrise else 18
+    t = day_of_year + ((approx_hour - lng_hour) / 24.0)
+
+    # Anomalia média e longitude verdadeira do sol.
+    mean_anomaly = (0.9856 * t) - 3.289
+    true_long = (mean_anomaly
+                 + 1.916 * math.sin(math.radians(mean_anomaly))
+                 + 0.020 * math.sin(math.radians(2 * mean_anomaly))
+                 + 282.634) % 360
+
+    # Ascensão reta (em horas), no mesmo quadrante da longitude.
+    right_asc = math.degrees(
+        math.atan(0.91764 * math.tan(math.radians(true_long)))) % 360
+    right_asc += (math.floor(true_long / 90) * 90
+                  - math.floor(right_asc / 90) * 90)
+    right_asc /= 15.0
+
+    # Declinação e ângulo horário (zênite oficial: 90.833°).
+    sin_dec = 0.39782 * math.sin(math.radians(true_long))
+    cos_dec = math.cos(math.asin(sin_dec))
+    cos_h = ((math.cos(math.radians(90.833))
+              - sin_dec * math.sin(math.radians(latitude)))
+             / (cos_dec * math.cos(math.radians(latitude))))
+    if cos_h > 1 or cos_h < -1:
+        return None  # o sol não nasce (cos_h > 1) ou não se põe (< -1)
+    hour_angle = (360 - math.degrees(math.acos(cos_h))) if sunrise \
+        else math.degrees(math.acos(cos_h))
+    hour_angle /= 15.0
+
+    # Hora média local do evento, convertida para UTC.
+    local_mean = hour_angle + right_asc - 0.06571 * t - 6.622
+    return (local_mean - lng_hour) % 24
+
+
+def sun_times(day, latitude, longitude):
+    """(nascer, pôr) do sol em minutos do horário local, ou None.
+
+    Algoritmo solar padrão (Almanac for Computers / NOAA), 100%
+    offline: só a data, a latitude e a longitude — nada de rede nem de
+    GeoClue. A precisão típica é de poucos minutos, de sobra para
+    agendar a luz noturna. Retorna None no dia/noite polar.
+    """
+    day_of_year = day.timetuple().tm_yday
+    lng_hour = longitude / 15.0
+    sunrise_utc = _sun_event(day_of_year, lng_hour, latitude, True)
+    sunset_utc = _sun_event(day_of_year, lng_hour, latitude, False)
+    if sunrise_utc is None or sunset_utc is None:
+        return None
+    offset = _utc_offset_minutes(day)
+    return ((sunrise_utc * 60 + offset) % (24 * 60),
+            (sunset_utc * 60 + offset) % (24 * 60))
+
+
+def parse_coordinate(text, minimum, maximum):
+    """Texto -> coordenada válida, ou None. Aceita vírgula ou ponto
+    decimal ("-23,55" e "-23.55" valem o mesmo)."""
+    try:
+        value = float(str(text).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    if not (minimum <= value <= maximum):
+        return None
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Configuração (~/.config/venom/nightlight.conf, chave=valor)
+# ---------------------------------------------------------------------------
+
+class NightlightConfig:
+    """Configuração do modo noturno com os padrões do Venom/GNOME."""
+
+    MODES = ("off", "manual", "auto")
+
+    def __init__(self, values=None):
+        values = values or {}
+        self.enabled = bool(values.get("enabled", DEFAULTS["enabled"]))
+        self.temperature = int(values.get(
+            "temperature", DEFAULTS["temperature"]))
+        self.temperature = max(TEMP_MIN, min(TEMP_MAX, self.temperature))
+        self.mode = values.get("mode", DEFAULTS["mode"])
+        if self.mode not in self.MODES:
+            self.mode = "off"
+        self.start = self._valid_time(
+            values.get("start"), DEFAULTS["start"])
+        self.end = self._valid_time(values.get("end"), DEFAULTS["end"])
+        self.latitude = self._valid_coord(
+            values.get("latitude"), DEFAULTS["latitude"], -90.0, 90.0)
+        self.longitude = self._valid_coord(
+            values.get("longitude"), DEFAULTS["longitude"], -180.0, 180.0)
+
+    @staticmethod
+    def _valid_time(value, fallback):
+        return value if parse_time(value) is not None else fallback
+
+    @staticmethod
+    def _valid_coord(value, fallback, minimum, maximum):
+        parsed = parse_coordinate(value, minimum, maximum) \
+            if value is not None else None
+        return parsed if parsed is not None else fallback
+
+    @classmethod
+    def load(cls, path=CONFIG_FILE):
+        """Lê o arquivo de configuração; padrões se não existir."""
+        values = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    key, sep, value = line.partition("=")
+                    if not sep:
+                        continue
+                    values[key.strip()] = value.strip()
+        except OSError:
+            pass
+        if "enabled" in values:
+            values["enabled"] = values["enabled"].lower() in (
+                "1", "true", "sim", "yes", "on")
+        if "temperature" in values:
+            try:
+                values["temperature"] = int(values["temperature"])
+            except ValueError:
+                del values["temperature"]
+        return cls(values)
+
+    def save(self, path=CONFIG_FILE):
+        """Grava a configuração (cria a pasta se preciso)."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        text = (
+            "# Modo Noturno do Venom OS — gerado por venom-nightlight\n"
+            f"enabled={'true' if self.enabled else 'false'}\n"
+            f"temperature={self.temperature}\n"
+            f"mode={self.mode}\n"
+            f"start={self.start}\n"
+            f"end={self.end}\n"
+            f"latitude={self.latitude:.6g}\n"
+            f"longitude={self.longitude:.6g}\n"
+        )
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def should_be_active(self, now=None):
+        """True se a tela deve estar quente neste momento."""
+        if not self.enabled:
+            return False
+        if self.mode == "off":
+            # Sem horário: vale só o botão liga/desliga.
+            return True
+        now = now or datetime.now()
+        now_minutes = now.hour * 60 + now.minute
+        if self.mode == "manual":
+            return in_window(now_minutes, parse_time(self.start),
+                             parse_time(self.end))
+        # Automático: do pôr do sol ao nascer do sol (a janela cruza a
+        # meia-noite, como no in_window). No dia/noite polar não há o
+        # que seguir — fica neutro.
+        times = sun_times(now.date(), self.latitude, self.longitude)
+        if times is None:
+            return False
+        sunrise, sunset = times
+        return in_window(now_minutes, int(sunset), int(sunrise))
+
+
+# ---------------------------------------------------------------------------
+# Aplicação via XRandR
+# ---------------------------------------------------------------------------
+
+def _log_err(message):
+    print(f"venom-nightlight: {message}", file=sys.stderr)
+
+
+def connected_outputs():
+    """Nomes das saídas de vídeo conectadas, segundo o xrandr."""
+    try:
+        result = subprocess.run(
+            ["xrandr"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log_err(f"não foi possível executar o xrandr: {exc}")
+        return []
+    outputs = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        # "eDP-1 connected primary 1920x1080+0+0 ..." — o segundo campo
+        # separa "connected" de "disconnected" sem ambiguidade.
+        if len(parts) >= 2 and parts[1] == "connected":
+            outputs.append(parts[0])
+    return outputs
+
+
+def apply_temperature(kelvin, outputs=None):
+    """Aplica a temperatura em todas as saídas conectadas."""
+    outputs = outputs if outputs is not None else connected_outputs()
+    if not outputs:
+        _log_err("nenhuma saída de vídeo conectada encontrada")
+        return False
+    red, green, blue = kelvin_to_rgb(kelvin)
+    gamma = f"{red:.2f}:{green:.2f}:{blue:.2f}"
+    ok = True
+    for output in outputs:
+        try:
+            result = subprocess.run(
+                ["xrandr", "--output", output, "--gamma", gamma],
+                capture_output=True, text=True, timeout=10)
+            if result.returncode != 0:
+                _log_err(f"xrandr falhou em {output}: "
+                         f"{result.stderr.strip()}")
+                ok = False
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log_err(f"xrandr falhou em {output}: {exc}")
+            ok = False
+    return ok
+
+
+def reset_gamma(outputs=None):
+    """Volta ao neutro (6500 K, gama 1.0:1.0:1.0) em todas as saídas."""
+    return apply_temperature(TEMP_MAX, outputs)
+
+
+def apply_from_config(config, now=None):
+    """Aplica o estado que a configuração pede neste momento.
+
+    Retorna "applied" (quente), "neutral" (neutro) ou um motivo de
+    falha ("no-display", "no-outputs"). Sem display X, apenas registra
+    no stderr — nunca levanta exceção: este caminho roda no login.
+    """
+    if not os.environ.get("DISPLAY"):
+        _log_err("sem display X (DISPLAY vazio); nada a fazer")
+        return "no-display"
+    outputs = connected_outputs()
+    if not outputs:
+        return "no-outputs"
+    if config.should_be_active(now):
+        return "applied" if apply_temperature(
+            config.temperature, outputs) else "no-outputs"
+    return "neutral" if reset_gamma(outputs) else "no-outputs"
+
+
+# ---------------------------------------------------------------------------
+# Modos de linha de comando (--apply / --watch)
+# ---------------------------------------------------------------------------
+
+def cmd_apply():
+    """Aplica a configuração salva uma vez e sai (sempre código 0)."""
+    apply_from_config(NightlightConfig.load())
+    return 0
+
+
+def cmd_watch():
+    """Aplica agora e confere o horário a cada 5 minutos.
+
+    Instância única via flock no arquivo de trava: se outro --watch já
+    estiver rodando nesta sessão, este sai em silêncio. É assim que o
+    agendamento liga/desliga sozinho sem um daemon do sistema — a
+    entrada de autostart da sessão inicia o --watch no login.
+    """
+    if not os.environ.get("DISPLAY"):
+        _log_err("sem display X (DISPLAY vazio); nada a fazer")
+        return 0
+    os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+    lock_fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        _log_err("outro venom-nightlight --watch já está rodando")
+        return 0
+    while True:
+        apply_from_config(NightlightConfig.load())
+        time.sleep(WATCH_INTERVAL_SECONDS)
+
+
+# ---------------------------------------------------------------------------
+# Janela de configurações (GTK 4, o visual do Venom)
+# ---------------------------------------------------------------------------
+
+CSS = f"""
+window, .venom-bg {{
+  background-color: {VENOM_BG};
+  color: #f2f2f2;
+}}
+.venom-title {{
+  font-size: 24px;
+  font-weight: 800;
+}}
+.venom-accent {{
+  background-color: {VENOM_BLUE};
+  color: white;
+  font-weight: bold;
+}}
+.dim {{
+  color: alpha(#ffffff, 0.6);
+}}
+.section-title {{
+  color: alpha(#ffffff, 0.6);
+  font-weight: bold;
+  font-size: 12px;
+}}
+switch:checked {{
+  background-color: {VENOM_BLUE};
+}}
+scale > trough > highlight {{
+  background-color: {VENOM_BLUE};
+}}
+scale > trough > slider {{
+  background-color: #f2f2f2;
+}}
+entry {{
+  background-color: alpha(#ffffff, 0.06);
+  color: #f2f2f2;
+}}
+.error-text {{
+  color: #ff6b5e;
+  font-weight: bold;
+}}
+"""
+
+
+def _format_coord(value):
+    """Coordenada para a tela, com vírgula decimal (pt-BR)."""
+    return f"{value:.6g}".replace(".", ",")
+
+
+def run_gui():
+    """Abre a janela "Modo Noturno". O GTK só é importado aqui dentro:
+    os modos --apply/--watch e os testes não precisam de display."""
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk, GLib
+
+    class NightlightWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Modo Noturno")
+            self.set_icon_name("venom")
+            self.set_default_size(480, 0)
+            self.config = NightlightConfig.load()
+            self._preview_source = None
+
+            css_provider = Gtk.CssProvider()
+            css_provider.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                self.get_display(), css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                           spacing=0)
+            root.set_margin_top(24)
+            root.set_margin_bottom(18)
+            root.set_margin_start(22)
+            root.set_margin_end(22)
+            self.set_child(root)
+
+            # Cabeçalho: serpente + título, o mesmo padrão do venom-sobre.
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                             spacing=14)
+            if os.path.exists(ICON_PATH):
+                icon = Gtk.Image.new_from_file(ICON_PATH)
+            else:
+                icon = Gtk.Image.new_from_icon_name("venom")
+            icon.set_pixel_size(56)
+            header.append(icon)
+            title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                spacing=3)
+            title = Gtk.Label(label="Modo Noturno")
+            title.add_css_class("venom-title")
+            title.set_halign(Gtk.Align.START)
+            subtitle = Gtk.Label(
+                label="Tons mais quentes à noite, menos cansaço nos olhos")
+            subtitle.add_css_class("dim")
+            subtitle.set_halign(Gtk.Align.START)
+            subtitle.set_wrap(True)
+            title_box.append(title)
+            title_box.append(subtitle)
+            header.append(title_box)
+            root.append(header)
+
+            # Liga/desliga.
+            enable_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+            enable_row.set_margin_top(22)
+            enable_label = Gtk.Label(label="Ativar o modo noturno")
+            enable_label.set_halign(Gtk.Align.START)
+            enable_label.set_hexpand(True)
+            self.enable_switch = Gtk.Switch()
+            self.enable_switch.set_active(self.config.enabled)
+            self.enable_switch.set_valign(Gtk.Align.CENTER)
+            self.enable_switch.connect(
+                "notify::active", self._on_enable_toggled)
+            enable_row.append(enable_label)
+            enable_row.append(self.enable_switch)
+            root.append(enable_row)
+
+            # Temperatura de cor.
+            temp_title = Gtk.Label(label="TEMPERATURA DE COR")
+            temp_title.add_css_class("section-title")
+            temp_title.set_halign(Gtk.Align.START)
+            temp_title.set_margin_top(20)
+            root.append(temp_title)
+
+            temp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                               spacing=10)
+            temp_row.set_margin_top(6)
+            self.temp_scale = Gtk.Scale.new_with_range(
+                Gtk.Orientation.HORIZONTAL, TEMP_MIN, TEMP_MAX, 50)
+            self.temp_scale.set_value(self.config.temperature)
+            self.temp_scale.set_digits(0)
+            self.temp_scale.set_hexpand(True)
+            self.temp_scale.add_mark(TEMP_MIN, Gtk.PositionType.BOTTOM,
+                                     "2700 K")
+            self.temp_scale.add_mark(TEMP_MAX, Gtk.PositionType.BOTTOM,
+                                     "6500 K")
+            self.temp_scale.connect("value-changed", self._on_temp_changed)
+            self.temp_value = Gtk.Label()
+            self.temp_value.set_valign(Gtk.Align.START)
+            temp_row.append(self.temp_scale)
+            temp_row.append(self.temp_value)
+            root.append(temp_row)
+            self._update_temp_label()
+
+            # Horário: os três modos do GNOME — desligado (só o botão),
+            # manual (horários) e automático (pôr/nascer do sol).
+            sched_title = Gtk.Label(label="HORÁRIO")
+            sched_title.add_css_class("section-title")
+            sched_title.set_halign(Gtk.Align.START)
+            sched_title.set_margin_top(20)
+            root.append(sched_title)
+
+            self.off_check = Gtk.CheckButton(
+                label="Desligado — liga e desliga só no botão acima")
+            self.manual_check = Gtk.CheckButton(
+                label="Manual — nos horários abaixo")
+            self.auto_check = Gtk.CheckButton(
+                label="Automático — do pôr do sol ao nascer do sol")
+            self.manual_check.set_group(self.off_check)
+            self.auto_check.set_group(self.off_check)
+            active_check = {
+                "off": self.off_check,
+                "manual": self.manual_check,
+                "auto": self.auto_check,
+            }[self.config.mode]
+            active_check.set_active(True)
+            for check in (self.off_check, self.manual_check,
+                          self.auto_check):
+                check.connect("toggled", self._on_mode_toggled)
+            mode_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                               spacing=4)
+            mode_box.set_margin_top(6)
+            mode_box.append(self.off_check)
+            mode_box.append(self.manual_check)
+            mode_box.append(self.auto_check)
+            root.append(mode_box)
+
+            # Horários do modo manual.
+            time_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                               spacing=8)
+            time_row.set_margin_top(8)
+            from_label = Gtk.Label(label="Das")
+            self.start_entry = Gtk.Entry(text=self.config.start)
+            self.start_entry.set_width_chars(6)
+            self.start_entry.set_max_length(5)
+            to_label = Gtk.Label(label="às")
+            self.end_entry = Gtk.Entry(text=self.config.end)
+            self.end_entry.set_width_chars(6)
+            self.end_entry.set_max_length(5)
+            time_row.append(from_label)
+            time_row.append(self.start_entry)
+            time_row.append(to_label)
+            time_row.append(self.end_entry)
+            root.append(time_row)
+
+            # Coordenadas do modo automático.
+            coord_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                                spacing=8)
+            coord_row.set_margin_top(8)
+            lat_label = Gtk.Label(label="Latitude")
+            self.lat_entry = Gtk.Entry(
+                text=_format_coord(self.config.latitude))
+            self.lat_entry.set_width_chars(9)
+            lon_label = Gtk.Label(label="Longitude")
+            self.lon_entry = Gtk.Entry(
+                text=_format_coord(self.config.longitude))
+            self.lon_entry.set_width_chars(9)
+            self.lat_entry.connect("changed", self._on_coord_changed)
+            self.lon_entry.connect("changed", self._on_coord_changed)
+            coord_row.append(lat_label)
+            coord_row.append(self.lat_entry)
+            coord_row.append(lon_label)
+            coord_row.append(self.lon_entry)
+            root.append(coord_row)
+
+            self.sun_label = Gtk.Label()
+            self.sun_label.add_css_class("dim")
+            self.sun_label.set_halign(Gtk.Align.START)
+            self.sun_label.set_margin_top(4)
+            self.sun_label.set_wrap(True)
+            root.append(self.sun_label)
+
+            # Estado atual.
+            self.status_label = Gtk.Label()
+            self.status_label.add_css_class("dim")
+            self.status_label.set_halign(Gtk.Align.START)
+            self.status_label.set_margin_top(18)
+            self.status_label.set_wrap(True)
+            root.append(self.status_label)
+
+            # Botões.
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                              spacing=10)
+            buttons.set_margin_top(16)
+            buttons.set_halign(Gtk.Align.END)
+            disable_button = Gtk.Button(label="Desativar")
+            disable_button.connect("clicked", self._on_disable_clicked)
+            apply_button = Gtk.Button(label="Aplicar agora")
+            apply_button.add_css_class("venom-accent")
+            apply_button.connect("clicked", self._on_apply_clicked)
+            buttons.append(disable_button)
+            buttons.append(apply_button)
+            root.append(buttons)
+
+            self._update_mode_sensitivity()
+            self._update_sun_label()
+            self._update_status()
+            self.connect("close-request", self._on_close)
+
+        # -- leitura da janela para a configuração ---------------------
+
+        def _selected_mode(self):
+            if self.manual_check.get_active():
+                return "manual"
+            if self.auto_check.get_active():
+                return "auto"
+            return "off"
+
+        def _read_ui(self):
+            """Passa os controles para self.config; False se algo que o
+            modo selecionado usa estiver inválido (o erro já foi
+            mostrado). Campos de outro modo com texto inválido só são
+            ignorados — nunca travam a janela."""
+            self.config.enabled = self.enable_switch.get_active()
+            self.config.temperature = int(self.temp_scale.get_value())
+            self.config.mode = self._selected_mode()
+
+            start = self.start_entry.get_text().strip()
+            end = self.end_entry.get_text().strip()
+            if parse_time(start) is not None and \
+                    parse_time(end) is not None:
+                # Normaliza "7:00" para "07:00".
+                self.config.start = format_time(parse_time(start))
+                self.config.end = format_time(parse_time(end))
+                self.start_entry.set_text(self.config.start)
+                self.end_entry.set_text(self.config.end)
+            elif self.config.mode == "manual":
+                self._show_error(
+                    "Horário inválido — use o formato 19:00 "
+                    "(hora:minuto).")
+                return False
+
+            latitude = parse_coordinate(
+                self.lat_entry.get_text(), -90.0, 90.0)
+            longitude = parse_coordinate(
+                self.lon_entry.get_text(), -180.0, 180.0)
+            if latitude is not None and longitude is not None:
+                self.config.latitude = latitude
+                self.config.longitude = longitude
+            elif self.config.mode == "auto":
+                self._show_error(
+                    "Coordenadas inválidas — latitude entre -90 e 90, "
+                    "longitude entre -180 e 180 (ex.: -23,55 e -46,63).")
+                return False
+
+            self.status_label.remove_css_class("error-text")
+            return True
+
+        def _show_error(self, message):
+            self.status_label.set_label(message)
+            self.status_label.add_css_class("error-text")
+
+        def _save_and_apply(self):
+            if not self._read_ui():
+                return False
+            self.config.save()
+            apply_from_config(self.config)
+            self._update_status()
+            return True
+
+        # -- sinais -----------------------------------------------------
+
+        def _on_enable_toggled(self, *_args):
+            self._save_and_apply()
+
+        def _on_mode_toggled(self, *_args):
+            self._update_mode_sensitivity()
+            self._update_sun_label()
+            self._save_and_apply()
+
+        def _on_coord_changed(self, *_args):
+            self._update_sun_label()
+
+        def _on_temp_changed(self, *_args):
+            self._update_temp_label()
+            # Prévia ao vivo: arrastando com o modo ligado, a tela muda
+            # na hora; o estado definitivo (com o horário) é aplicado ao
+            # salvar pelos outros caminhos.
+            if not self.enable_switch.get_active():
+                return
+            if self._preview_source is not None:
+                GLib.source_remove(self._preview_source)
+            self._preview_source = GLib.timeout_add(400, self._preview)
+
+        def _preview(self):
+            self._preview_source = None
+            self.config.temperature = int(self.temp_scale.get_value())
+            self.config.save()
+            apply_temperature(self.config.temperature)
+            self._update_status()
+            return False
+
+        def _on_apply_clicked(self, *_args):
+            self._save_and_apply()
+
+        def _on_disable_clicked(self, *_args):
+            # Desligar o interruptor já salva e volta ao neutro pelo
+            # sinal notify::active; o reset explícito cobre o caso de o
+            # interruptor já estar desligado (nenhum sinal é emitido).
+            # Não passa por _read_ui de propósito: desativar tem que
+            # funcionar mesmo com um campo inválido na tela.
+            self.enable_switch.set_active(False)
+            self.config.enabled = False
+            self.config.save()
+            reset_gamma()
+            self._update_status()
+
+        def _on_close(self, *_args):
+            # Fecha salvando: o --watch da sessão lê o arquivo e mantém
+            # o estado certo mesmo sem a janela aberta.
+            if self._read_ui():
+                self.config.save()
+                apply_from_config(self.config)
+            return False
+
+        # -- textos ------------------------------------------------------
+
+        def _update_temp_label(self):
+            self.temp_value.set_label(
+                f"{int(self.temp_scale.get_value())} K")
+
+        def _update_mode_sensitivity(self):
+            mode = self._selected_mode()
+            self.start_entry.set_sensitive(mode == "manual")
+            self.end_entry.set_sensitive(mode == "manual")
+            self.lat_entry.set_sensitive(mode == "auto")
+            self.lon_entry.set_sensitive(mode == "auto")
+
+        def _update_sun_label(self):
+            if not self.auto_check.get_active():
+                self.sun_label.set_label("")
+                return
+            latitude = parse_coordinate(
+                self.lat_entry.get_text(), -90.0, 90.0)
+            longitude = parse_coordinate(
+                self.lon_entry.get_text(), -180.0, 180.0)
+            if latitude is None or longitude is None:
+                self.sun_label.set_label(
+                    "Digite as coordenadas da sua cidade — o Venom "
+                    "calcula o sol sem internet.")
+                return
+            times = sun_times(datetime.now().date(), latitude, longitude)
+            if times is None:
+                self.sun_label.set_label(
+                    "Hoje o sol não nasce ou não se põe nessas "
+                    "coordenadas (dia/noite polar).")
+                return
+            sunrise, sunset = times
+            self.sun_label.set_label(
+                f"Sol de hoje: nasce às {format_time(sunrise)} e se "
+                f"põe às {format_time(sunset)}.")
+
+        def _update_status(self):
+            temp = int(self.temp_scale.get_value())
+            if not self.enable_switch.get_active():
+                text = "O modo noturno está desligado."
+            elif self.off_check.get_active():
+                text = (f"Ativo agora em {temp} K — sem horário, "
+                        f"controlado pelo botão.")
+            elif self.manual_check.get_active():
+                text = (f"Manual: todos os dias das "
+                        f"{self.start_entry.get_text()} às "
+                        f"{self.end_entry.get_text()}, em {temp} K.")
+            else:
+                times = sun_times(datetime.now().date(),
+                                  self.config.latitude,
+                                  self.config.longitude)
+                if times is None:
+                    text = (f"Automático em {temp} K — hoje não há "
+                            f"pôr/nascer do sol nas suas coordenadas.")
+                else:
+                    sunrise, sunset = times
+                    text = (f"Automático: das {format_time(sunset)} "
+                            f"(pôr do sol) às {format_time(sunrise)} "
+                            f"(nascer do sol), em {temp} K.")
+            self.status_label.set_label(text)
+
+    class NightlightApp(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="os.venom.NightLight")
+            settings = Gtk.Settings.get_default()
+            if settings is not None:
+                settings.set_property(
+                    "gtk-application-prefer-dark-theme", True)
+
+        def do_activate(self):
+            window = NightlightWindow(self)
+            window.present()
+
+    app = NightlightApp()
+    app.run([])
+    return 0
+
+
+USAGE = """Uso:
+  venom-nightlight           abre a janela do Modo Noturno
+  venom-nightlight --apply   aplica a configuração salva e sai
+  venom-nightlight --watch   aplica e confere o horário a cada 5 minutos
+"""
+
+
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(USAGE)
+        return 0
+    if "--apply" in argv:
+        return cmd_apply()
+    if "--watch" in argv:
+        return cmd_watch()
+    return run_gui()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# venom-os-release — write the Venom OS identity (/etc/os-release).
+#
+# Usage: venom-os-release [ROOT]  (default ROOT is /)
+# The installed system must identify as Venom OS, not Arch Linux:
+# os-release comes from the Arch `filesystem` package, so without this
+# the installed system (and fastfetch) would say "Arch Linux".
+set -Eeuo pipefail
+
+root="${1:-/}"
+os_release="$root/etc/os-release"
+
+install -d "$(dirname "$os_release")"
+cat > "$os_release" <<'OS_EOF'
+NAME="Venom OS"
+PRETTY_NAME="Venom OS"
+ID=venom
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;37;136;255"
+HOME_URL="https://github.com/cn1988r-coder/forja-iso"
+DOCUMENTATION_URL="https://github.com/cn1988r-coder/forja-iso"
+SUPPORT_URL="https://github.com/cn1988r-coder/forja-iso"
+BUG_REPORT_URL="https://github.com/cn1988r-coder/forja-iso/issues"
+LOGO=venom
+OS_EOF
