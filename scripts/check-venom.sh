@@ -731,7 +731,15 @@ assert "ExecStop=/usr/local/lib/venom/venom-backlight save" in brightness_unit_t
 assert "Before=display-manager.service" in brightness_unit_text, "Brightness restore must land before LightDM"
 assert "WantedBy=multi-user.target" in brightness_unit_text, "Brightness service must be wanted by multi-user.target"
 _backlight_mask = root / "airootfs/etc/systemd/system/systemd-backlight@.service"
-assert _backlight_mask.is_symlink() and str(_backlight_mask.readlink()) == "/dev/null", "systemd-backlight@.service must be masked (symlink to /dev/null): venom-brightness-restore is the single owner of the backlight state"
+# The mask may arrive two ways: as the static symlink in a local profile
+# copy, OR created at build time by customize_airootfs.sh. The second
+# way is the one that survives the GitHub web UI upload (it cannot
+# deliver a symlink — run #1, 2026-12-09, failed here because the repo
+# had no static mask file at all). Either source satisfies the mask;
+# neither present is a failure.
+_mask_in_profile = _backlight_mask.is_symlink() and str(_backlight_mask.readlink()) == "/dev/null"
+_mask_at_build = "ln -sf /dev/null /etc/systemd/system/systemd-backlight@.service" in customize_text
+assert _mask_in_profile or _mask_at_build, "systemd-backlight@.service must be masked (symlink to /dev/null): venom-brightness-restore is the single owner of the backlight state"
 assert '"venom-brightness-restore.service"' in installer_text, "venom-installer must enable venom-brightness-restore.service on the installed system"
 assert "venom-backlight" in apply_desktop and "venom-brightness-restore.service" in apply_desktop, "venom-apply-desktop must copy the brightness helper and service into the installed system"
 assert "systemd-backlight@.service" in apply_desktop, "venom-apply-desktop must copy the systemd-backlight mask into the installed system"
