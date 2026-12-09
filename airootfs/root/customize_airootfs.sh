@@ -12,6 +12,17 @@ systemctl enable lightdm.service
 systemctl enable pacman-init.service
 systemctl set-default graphical.target
 
+# systemd-backlight@.service is MASKED here, at build time: the mask is
+# a symlink to /dev/null, and the GitHub web UI upload cannot deliver a
+# symlink (the same limitation as the executable bit, below), so the
+# profile cannot ship it as a static airootfs file — the repo copy has
+# none, and check-venom.sh failed the first MATE build (run #1,
+# 2026-12-09) for exactly that. Creating it here puts the mask in the
+# live root, where venom-apply-desktop finds it (-L test) and copies it
+# with cp -a into the installed system. venom-brightness-restore is the
+# single owner of the backlight state; systemd-backlight must stay out.
+ln -sf /dev/null /etc/systemd/system/systemd-backlight@.service
+
 # Garante usuario live sem senha para rodar o instalador
 if ! id -u liveuser >/dev/null 2>&1; then
   useradd -m -G wheel,network,audio,video,storage -s /bin/bash liveuser
