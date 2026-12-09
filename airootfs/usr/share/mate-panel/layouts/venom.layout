@@ -1,0 +1,73 @@
+# Venom OS MATE: TWO panels (Carlos, Dec 9, 2026) — a top panel
+# and a bottom panel, both full width.
+#
+# This is a mate-panel layout file (same format as the stock
+# default/fedora/linuxmint layouts shipped in the mate-panel package):
+# mate-panel materializes it into the user's dconf panel config on
+# first login when org.mate.panel default-layout is "venom" (set in
+# /etc/dconf/db/local.d/00-venom-mate). scripts/build-iso.sh does not
+# generate it; venom-pacstrap copies it into the installed system.
+#
+# TOP panel (32px): Brisk Menu (the Whisker-equivalent advanced
+# menu) at the left; at the right, the notification area (tray)
+# and the clock — the clock always shows the time + the
+# dd/mm/yyyy date (its prefs are the dconf defaults in
+# 00-venom-mate, object "clock").
+# BOTTOM panel (40px): the DOCK (mate-applet-dock: compact
+# icon-only task buttons — one button per app, its windows
+# grouped under it, pinned apps merged with running apps, one
+# indicator dot per open window; the pinned apps and indicator
+# behaviour are the dock's own dconf prefs in 00-venom-mate),
+# and show-desktop at the right edge.
+# Differences from the XFCE bar, honestly: mate-panel has no
+# floating mode (the panels are docked full-width, not length-97
+# floating), and the dock's running indicator is dots — one per
+# window, up to 4 — NOT a numeric badge (the applet has no such
+# option; hovering a button lists the app's windows instead).
+[Toplevel top]
+orientation=top
+expand=true
+size=32
+
+[Toplevel bottom]
+orientation=bottom
+expand=true
+size=40
+
+[Object menu]
+object-type=applet
+applet-iid=BriskMenuFactory::BriskMenu
+toplevel-id=top
+position=0
+locked=true
+
+[Object notification-area]
+object-type=applet
+applet-iid=NotificationAreaAppletFactory::NotificationAreaApplet
+toplevel-id=top
+position=90
+panel-right-stick=true
+locked=true
+
+[Object clock]
+object-type=applet
+applet-iid=ClockAppletFactory::ClockApplet
+toplevel-id=top
+position=95
+panel-right-stick=true
+locked=true
+
+[Object dock]
+object-type=applet
+applet-iid=DockAppletFactory::DockApplet
+toplevel-id=bottom
+position=0
+locked=true
+
+[Object show-desktop]
+object-type=applet
+applet-iid=WnckletFactory::ShowDesktopApplet
+toplevel-id=bottom
+position=99
+panel-right-stick=true
+locked=true
