@@ -1,0 +1,4 @@
+# Venom OS performance tuning: SSDs (non-rotational) skip the I/O
+# scheduler queue — the "none" scheduler is the fastest path for flash
+# storage. Rotational disks keep the kernel default.
+ACTION=="add|change", KERNEL=="sd[a-z]*|nvme[0-9]*n[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="none"
