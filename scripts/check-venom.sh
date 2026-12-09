@@ -318,7 +318,7 @@ assert 'pacstrap -K -C /etc/pacman.conf "$target_root"' in pacstrap_script, "pac
 assert 'install -D -m 0644 "$clean_pacman_conf" "$target_root/etc/pacman.conf"' in pacstrap_script, "Installed system must receive the clean official-repository configuration"
 assert "central-arch" not in pacstrap_script, "Stale Central Arch name remains in venom-pacstrap"
 # Full-distro install, not a bare Arch install: pacstrap installs the whole
-# 88-package manifest (base + MATE + Caja + Firefox + Shelly + Flatpak +
+# 89-package manifest (base + MATE + Caja + Firefox + Shelly + Flatpak +
 # LightDM + GRUB + Btrfs + Timeshift + cronie + WiFi + drivers + python/python-gobject for the Sobre Venom OS panel + xorg-xrandr for the Modo Noturno tool + bigicons-papient for the BigCommunity icon theme), and the target is branded Venom OS in GRUB.
 # mate-system-monitor is deliberately NOT in the set: Carlos (Dec 7, 2026)
 # ordered the stock desktop system monitor removed — only Venom's own panel stays (the same rule that kept xfce4-taskmanager out of the XFCE edition).
@@ -334,7 +334,7 @@ assert "GRUB_DISABLE_OS_PROBER=true" in pacstrap_script, "Installed GRUB must di
 assert 'esp_efi_dir="$target_root/boot/efi/EFI"' in pacstrap_script, "pacstrap must clean foreign EFI bootloaders from the target ESP during install"
 assert "manjaro|ubuntu|debian|fedora|opensuse|endeavou?os|garuda|arch" in pacstrap_script, "ESP cleanup must remove only the known foreign vendor dirs (never EFI/BOOT or Venom OS)"
 assert 'packages_file="/usr/share/venom/installed-packages.x86_64"' in pacstrap_script, "pacstrap must install from the Venom OS manifest, not just base"
-assert len(packages) == 88, "Installed-packages manifest must contain the full 88-package distro set"
+assert len(packages) == 89, "Installed-packages manifest must contain the full 89-package distro set"
 assert "mate-system-monitor" not in packages, "mate-system-monitor must stay out (Carlos: only the Venom system panel, no stock desktop monitor)"
 assert {"timeshift", "cronie"} <= set(packages), "Installed system is missing Timeshift or cronie (snapshot scheduling)"
 assert "fastfetch" in packages, "Installed system is missing fastfetch"
@@ -479,10 +479,15 @@ for _lst in ("packages.x86_64", "airootfs/usr/share/venom/installed-packages.x86
     _pkgs = (root / _lst).read_text().splitlines()
     assert "wpa_supplicant" in _pkgs, f"{_lst} must include wpa_supplicant (WiFi backend)"
     assert "wireless-regdb" in _pkgs, f"{_lst} must include wireless-regdb"
+        # Without xdg-user-dirs in the INSTALLED system, nothing creates the
+            # user's XDG folders (Imagens, Musica, Videos...) after install --
+                # they only exist in the live session. Carlos hit this Dec 9, 2026.
+                    assert "xdg-user-dirs" in _pkgs, f"{_lst} must include xdg-user-dirs (creates the user folders)"
 # UEFI memtest entry must name the file mkarchiso actually installs.
 assert "memtest86x64.efi" in (root / "efiboot/loader/entries/venom-x86_64-memtest86+.conf").read_text(), "UEFI memtest entry must reference memtest86x64.efi"
 # Hostname and clock.
 assert (root / "airootfs/etc/hostname").read_text().strip() == "venom", "Live hostname must be venom"
+
 assert "ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime" in customize_text, "customize_airootfs.sh must set the live clock to America/Sao_Paulo"
 assert "INCLUDE archiso_tail.cfg" in (root / "syslinux/archiso_pxe.cfg").read_text(), "PXE menu must include archiso_tail.cfg"
 
