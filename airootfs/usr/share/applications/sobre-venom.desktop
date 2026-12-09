@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Sobre o Venom OS
+GenericName=Informações do sistema
+Comment=Informações do sistema Venom OS — instalação, memória e processador
+Exec=/usr/local/bin/venom-sobre
+Icon=venom
+Terminal=false
+Categories=System;
+Keywords=sistema;informações;sobre;venom;memória;processador;
+StartupWMClass=os.venom.Sobre

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Modo Noturno
+GenericName=Luz noturna
+Comment=Luz noturna do Venom OS — tons mais quentes à noite, menos cansaço nos olhos
+Exec=/usr/local/bin/venom-nightlight
+Icon=venom
+Terminal=false
+Categories=Settings;
+Keywords=noturno;luz;noite;tela;temperatura;cor;venom;
+StartupWMClass=os.venom.NightLight
