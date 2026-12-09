@@ -9,8 +9,9 @@
 
 # Panel: use the Venom layout (airootfs/usr/share/mate-panel/layouts/
 # venom.layout — TWO panels, Carlos Dec 9, 2026: TOP with the Brisk
-# Menu at the left and the notification area + clock at the right;
-# BOTTOM with the compact grouped Dock + show desktop).
+# Menu at the left, five plain LAUNCHER shortcuts (atalhos) beside
+# it, and the notification area + clock at the right; BOTTOM with
+# the compact grouped Dock + show desktop).
 [org/mate/panel/general]
 default-layout='venom'
 
