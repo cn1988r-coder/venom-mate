@@ -348,6 +348,13 @@ assert "linux-lts" in packages and "linux-lts-headers" in packages, "Installed s
 assert "linux" not in set(packages), "Regular linux kernel must never be in the installed manifest (LTS only)"
 assert "IgnorePkg = linux" in clean_pacman, "pacman.conf must ignore the regular linux package so the system always stays on LTS"
 assert "IgnorePkg = linux" in live_pacman, "Live pacman.conf must ignore the regular linux package too (LTS only)"
+# Shelly pin (Carlos, Dec 9, 2026): the store stays on the approved
+# 3.2.1 forever — every pacman.conf must ignore shelly upgrades, the
+# same way the regular kernel is ignored. Explicit installs still
+# work (IgnorePkg only blocks upgrades; proven on the bench).
+assert "IgnorePkg = linux shelly" in profile_pacman, "Profile pacman.conf must pin shelly (IgnorePkg) so the store stays on 3.2.1"
+assert "IgnorePkg = linux shelly" in clean_pacman, "Installed pacman.conf must pin shelly (IgnorePkg) so the store stays on 3.2.1"
+assert "IgnorePkg = linux shelly" in live_pacman, "Live pacman.conf must pin shelly (IgnorePkg) so the store stays on 3.2.1"
 
 # --- Venom app repository: separate terminal commands, not pacman -Syu ---
 # System updates are Arch-only: the main pacman.conf must NOT include
@@ -514,7 +521,7 @@ apply_text = (root / "airootfs/usr/local/bin/venom-apply-desktop").read_text()
 assert "Refusing to continue: target /etc/skel/" in apply_text, "venom-apply-desktop must refuse an incomplete target skel"
 
 aur_builder = (root / "scripts/build-aur-packages.sh").read_text()
-for package in ("papirus-folders", "python-clickgen", "bibata-cursor-theme", "shelly", "grub-btrfs-git", "brisk-menu"):
+for package in ("papirus-folders", "python-clickgen", "bibata-cursor-theme", "grub-btrfs-git", "brisk-menu"):
     assert f"build_aur {package}" in aur_builder, f"AUR build is missing {package}"
 # bigicons-papient is NOT in the AUR (AUR RPC returns resultcount 0), so
 # it is NOT built via build_aur: it is built from BigLinux's own PKGBUILD
@@ -548,6 +555,27 @@ _monitor_b64 = root / "scripts/venom-monitor-1.0-1-any.pkg.tar.zst.b64"
 assert _monitor_b64.exists(), "Staged venom-monitor package transport (scripts/venom-monitor-1.0-1-any.pkg.tar.zst.b64) is missing"
 _monitor_pkg = _b64_pkg.b64decode(_monitor_b64.read_text())
 assert len(_monitor_pkg) == 8394 and _hashlib_pkg.sha256(_monitor_pkg).hexdigest() == "3c22af8335b904875596c989125f0ae6b6536e7f238f8fc84a94198c527c88ea", "Staged venom-monitor package does not match the approved 1.0-1 package (size/sha256)"
+
+# Shelly is PINNED to 3.2.1 (Carlos, Dec 9, 2026): the last release
+# before upstream's "Pearl" redesign (3.3.0+), which he rejected as
+# ugly. It must NOT be built from the AUR (that would produce the
+# current 3.4.x): the bench-proven 3.2.1 packages are staged exactly
+# like venom-mensagens/venom-monitor (base64 transport in scripts/,
+# sha256 pinned in build-aur-packages.sh), and pacman.conf carries
+# IgnorePkg = shelly so no update can replace it with the redesign.
+assert "build_aur shelly" not in aur_builder, "Shelly must NOT be built from the AUR (it is pinned to the staged 3.2.1 packages)"
+assert "shelly-3.2.1-1-x86_64.pkg.tar.zst.b64" in aur_builder, "build-aur-packages.sh must decode the staged shelly 3.2.1 package into /repo"
+assert "ebeb43d928e8071aff85430bee4bfa0dcc65fee9b09a99941990d9a1d01ec6ec" in aur_builder, "build-aur-packages.sh must verify the staged shelly package against its pinned sha256"
+assert "shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst.b64" in aur_builder, "build-aur-packages.sh must decode the staged shelly-flatpak-backend 3.2.1 package into /repo"
+assert "58f53c3135df65318d8f185ddd97fcdfcc170dcb0965cd7189f2ec7c869e21cb" in aur_builder, "build-aur-packages.sh must verify the staged shelly-flatpak-backend package against its pinned sha256"
+_shelly_b64 = root / "scripts/shelly-3.2.1-1-x86_64.pkg.tar.zst.b64"
+assert _shelly_b64.exists(), "Staged shelly 3.2.1 package transport (scripts/shelly-3.2.1-1-x86_64.pkg.tar.zst.b64) is missing"
+_shelly_pkg = _b64_pkg.b64decode(_shelly_b64.read_text())
+assert len(_shelly_pkg) == 3577233 and _hashlib_pkg.sha256(_shelly_pkg).hexdigest() == "ebeb43d928e8071aff85430bee4bfa0dcc65fee9b09a99941990d9a1d01ec6ec", "Staged shelly package does not match the approved 3.2.1 package (size/sha256)"
+_shelly_fb_b64 = root / "scripts/shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst.b64"
+assert _shelly_fb_b64.exists(), "Staged shelly-flatpak-backend 3.2.1 package transport (scripts/shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst.b64) is missing"
+_shelly_fb_pkg = _b64_pkg.b64decode(_shelly_fb_b64.read_text())
+assert len(_shelly_fb_pkg) == 421068 and _hashlib_pkg.sha256(_shelly_fb_pkg).hexdigest() == "58f53c3135df65318d8f185ddd97fcdfcc170dcb0965cd7189f2ec7c869e21cb", "Staged shelly-flatpak-backend package does not match the approved 3.2.1 package (size/sha256)"
 
 iso_packages = [line.strip() for line in (root / "packages.x86_64").read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
 assert not ({"papirus-folders", "bibata-cursor-theme", "bigicons-papient", "shelly", "grub-btrfs-git", "brisk-menu"} & set(iso_packages)), "AUR packages are appended dynamically by build-iso.sh; do not duplicate them in packages.x86_64"
@@ -1038,6 +1066,13 @@ assert "compositing-manager=true" in _dconf_text, "Marco compositing must be ON 
 assert "picture-filename='/usr/share/backgrounds/venom/venom-wallpaper.png'" in _dconf_text, "MATE defaults must set the Venom wallpaper"
 assert "picture-options='zoom'" in _dconf_text, "MATE wallpaper must be zoomed"
 assert "cursor-theme='Bibata-Modern-Classic'" in _dconf_text, "MATE defaults must set the Bibata cursor"
+# Bibata trim (Dec 9, 2026 — the MATE ISO hit 2.01 GiB, over GitHub's
+# 2 GiB Release limit): the AUR package ships twelve cursor variants
+# (~337 MB) but Venom only uses Bibata-Modern-Classic, so
+# customize_airootfs.sh must drop the other eleven from the live root
+# (the installed system still gets the full package via pacstrap).
+assert "for _venom_cursor in /usr/share/icons/Bibata-*" in customize_text, "customize_airootfs.sh must trim the unused Bibata cursor variants from the live image"
+assert "*/Bibata-Modern-Classic) ;;" in customize_text, "Bibata trim must keep Bibata-Modern-Classic"
 # Clock: hora + DATA dd/mm/aaaa sempre visíveis na barra (Carlos,
 # Dec 9, 2026). O applet usa o schema relocatable
 # org.mate.panel.applet.clock (verificado no mate-panel 1.28.1: keys
