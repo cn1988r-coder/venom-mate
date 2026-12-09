@@ -1,0 +1,40 @@
+name: Static checks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**'
+      - '!*.iso'
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode Venom branding logos
+        run: |
+          base64 -d branding/venom/venom-logo.png.b64 > branding/venom/venom-logo.png
+          base64 -d branding/venom/venom-icon.png.b64 > branding/venom/venom-icon.png
+          base64 -d branding/venom/venom-menu.png.b64 > branding/venom/venom-menu.png
+          base64 -d airootfs/usr/share/backgrounds/venom/venom-wallpaper.png.b64 > airootfs/usr/share/backgrounds/venom/venom-wallpaper.png
+      - name: Install YAML validator
+        run: sudo apt-get update && sudo apt-get install -y python3-yaml
+      - name: Check profile, installer files and shell syntax
+        run: |
+          set -euo pipefail
+          test -f profiledef.sh
+          test -f packages.x86_64
+          test -f pacman.conf
+          test -f airootfs/root/customize_airootfs.sh
+          test -f branding/venom/venom-icon.png.b64
+          test -f airootfs/usr/local/bin/venom-installer
+          test -f airootfs/usr/local/bin/venom-pacstrap
+          test -f airootfs/usr/local/bin/venom-apply-desktop
+          test -f syslinux/archiso_sys-linux.cfg
+          test -f efiboot/loader/loader.conf
+          bash -n profiledef.sh airootfs/root/customize_airootfs.sh
+          bash -n scripts/*.sh
+          bash scripts/check-venom.sh
+          echo "Static checks passed."
