@@ -487,7 +487,6 @@ for _lst in ("packages.x86_64", "airootfs/usr/share/venom/installed-packages.x86
 assert "memtest86x64.efi" in (root / "efiboot/loader/entries/venom-x86_64-memtest86+.conf").read_text(), "UEFI memtest entry must reference memtest86x64.efi"
 # Hostname and clock.
 assert (root / "airootfs/etc/hostname").read_text().strip() == "venom", "Live hostname must be venom"
-
 assert "ln -sf /usr/share/zoneinfo/America/Sao_Paulo /etc/localtime" in customize_text, "customize_airootfs.sh must set the live clock to America/Sao_Paulo"
 assert "INCLUDE archiso_tail.cfg" in (root / "syslinux/archiso_pxe.cfg").read_text(), "PXE menu must include archiso_tail.cfg"
 
