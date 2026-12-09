@@ -51,6 +51,7 @@ mate-screensaver
 mate-calc
 mate-utils
 dconf
+xdg-user-dirs
 pavucontrol
 gvfs
 gvfs-mtp
