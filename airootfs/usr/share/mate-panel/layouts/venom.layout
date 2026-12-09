@@ -9,16 +9,25 @@
 # generate it; venom-pacstrap copies it into the installed system.
 #
 # TOP panel (32px): Brisk Menu (the Whisker-equivalent advanced
-# menu) at the left; at the right, the notification area (tray)
-# and the clock — the clock always shows the time + the
-# dd/mm/yyyy date (its prefs are the dconf defaults in
-# 00-venom-mate, object "clock").
+# menu) at the left, then five plain LAUNCHER objects
+# (object-type=launcher — atalhos puros: shortcuts only, they
+# carry NO window state; clicking one simply opens the app), and
+# at the right the notification area (tray) and the clock — the
+# clock always shows the time + the dd/mm/yyyy date (its prefs
+# are the dconf defaults in 00-venom-mate, object "clock").
 # BOTTOM panel (40px): the DOCK (mate-applet-dock: compact
-# icon-only task buttons — one button per app, its windows
+# icon-only buttons — an app opens ON its own icon, its windows
 # grouped under it, pinned apps merged with running apps, one
 # indicator dot per open window; the pinned apps and indicator
 # behaviour are the dock's own dconf prefs in 00-venom-mate),
 # and show-desktop at the right edge.
+# Carlos's confirmed arrangement (Dec 9, 2026, ~18:04-18:07):
+# "atalho em cima, janela embaixo" — the shortcuts live on top,
+# and the open windows live on the bottom DOCK icons (NOT in a
+# wide window-list bar: he explicitly rejected the stock window
+# list's big buttons, "não é barra grandona"). An intermediate
+# arrangement with the Dock itself on the top panel was also
+# rejected — the top icons must be plain launchers.
 # Differences from the XFCE bar, honestly: mate-panel has no
 # floating mode (the panels are docked full-width, not length-97
 # floating), and the dock's running indicator is dots — one per
@@ -39,6 +48,41 @@ object-type=applet
 applet-iid=BriskMenuFactory::BriskMenu
 toplevel-id=top
 position=0
+locked=true
+
+[Object launcher-caja]
+object-type=launcher
+launcher-location=/usr/share/applications/caja-browser.desktop
+toplevel-id=top
+position=10
+locked=true
+
+[Object launcher-firefox]
+object-type=launcher
+launcher-location=/usr/share/applications/firefox.desktop
+toplevel-id=top
+position=20
+locked=true
+
+[Object launcher-terminal]
+object-type=launcher
+launcher-location=/usr/share/applications/mate-terminal.desktop
+toplevel-id=top
+position=30
+locked=true
+
+[Object launcher-mensagens]
+object-type=launcher
+launcher-location=/usr/share/applications/venom-mensagens.desktop
+toplevel-id=top
+position=40
+locked=true
+
+[Object launcher-settings]
+object-type=launcher
+launcher-location=/usr/share/applications/matecc.desktop
+toplevel-id=top
+position=50
 locked=true
 
 [Object notification-area]
