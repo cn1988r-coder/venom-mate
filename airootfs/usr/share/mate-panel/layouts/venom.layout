@@ -43,7 +43,7 @@ locked=true
 
 [Object notification-area]
 object-type=applet
-applet-iid=NotificationAreaAppletFactory::NotificationAreaApplet
+applet-iid=NotificationAreaAppletFactory::NotificationArea
 toplevel-id=top
 position=90
 panel-right-stick=true
