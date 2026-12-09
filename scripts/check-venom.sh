@@ -1048,7 +1048,7 @@ for _sec in _obj_sections:
     _by_panel.setdefault(_tp, []).append(int(re.search(r"position=(\d+)", _sec).group(1)))
 assert _obj_panel.get("menu") == "top" and _obj_panel.get("notification-area") == "top" and _obj_panel.get("clock") == "top", f"Brisk Menu, tray and clock must be on the TOP panel (got {_obj_panel})"
 assert all(_obj_panel.get(_launcher_obj) == "top" for _launcher_obj in ("launcher-caja", "launcher-firefox", "launcher-terminal", "launcher-mensagens", "launcher-settings")), f"All five launchers must be on the TOP panel (got {_obj_panel})"
-assert _obj_panel.get("window-list") == "bottom" and _obj_panel.get("show-desktop") == "bottom", f"Window list and show-desktop must be on the BOTTOM panel (got {_obj_panel})
+assert _obj_panel.get("window-list") == "bottom" and _obj_panel.get("show-desktop") == "bottom", f"Window list and show-desktop must be on the BOTTOM panel (got {_obj_panel})"
 assert "dock" not in _obj_panel, f"MATE layout must not define a dock object (got {_obj_panel})"
 assert len(_obj_sections) == 10, f"MATE layout must define exactly 10 objects (got {len(_obj_sections)})"
 assert all(_v == sorted(_v) for _v in _by_panel.values()), f"MATE layout positions must ascend within each panel (got {_by_panel})"
