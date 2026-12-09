@@ -1041,6 +1041,7 @@ assert all(_v == sorted(_v) for _v in _by_panel.values()), f"MATE layout positio
 _dconf_profile = root / "airootfs/etc/dconf/profile/user"
 assert _dconf_profile.exists(), "dconf profile is missing (sessions would not read the Venom MATE defaults)"
 assert "system-db:local" in _dconf_profile.read_text(encoding="utf-8"), "dconf profile must read the local system database"
+assert "system-db:site" not in _dconf_profile.read_text(encoding="utf-8"), "dconf profile must NOT reference a site database (no site.d sources exist; the missing db spammed xsession-errors and coincided with live panel applet load failures in the mate-v1 install test)"
 _dconf_keyfile = root / "airootfs/etc/dconf/db/local.d/00-venom-mate"
 assert _dconf_keyfile.exists(), "Venom MATE dconf defaults keyfile is missing"
 _dconf_text = _dconf_keyfile.read_text(encoding="utf-8")
@@ -1143,7 +1144,7 @@ assert 'cp -a "/etc/skel/$item" "$target_root/etc/skel/$item"' in pacstrap_scrip
 # venom-pacstrap copies /etc/dconf into the target and refuses without
 # them (the anti-stock lock), and venom-apply-desktop re-checks both
 # the dconf tree and the layout file with live fallbacks.
-assert 'cp -a /etc/dconf "$target_root/etc/dconf"' in pacstrap_script, "venom-pacstrap must copy the dconf defaults tree into the installed system"
+assert 'cp -a /etc/dconf/. "$target_root/etc/dconf/"' in pacstrap_script, "venom-pacstrap must copy the dconf defaults tree CONTENTS into the installed system (a plain cp -a of the dir nests it into /etc/dconf/dconf when the target dir already exists — proven by the mate-v1 install test)"
 assert "Refusing to install: live /etc/dconf Venom MATE defaults are missing" in pacstrap_script, "venom-pacstrap must refuse to install without the Venom MATE defaults"
 
 # Step 2: venom-installer runs venom-apply-desktop after its user step
