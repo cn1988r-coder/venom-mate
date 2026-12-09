@@ -73,8 +73,8 @@ done
 # from the live system if venom-pacstrap's copy is missing — without
 # them the installed desktop is stock MATE, not Venom.
 if [[ ! -f "$target_root/etc/dconf/db/local.d/00-venom-mate" && -f /etc/dconf/db/local.d/00-venom-mate ]]; then
-  install -d "$target_root/etc"
-  cp -a /etc/dconf "$target_root/etc/dconf"
+  install -d "$target_root/etc/dconf"
+  cp -a /etc/dconf/. "$target_root/etc/dconf/"
   echo "Installed Venom MATE dconf defaults into target (fallback)"
 fi
 if [[ ! -f "$target_root/usr/share/mate-panel/layouts/venom.layout" && -f /usr/share/mate-panel/layouts/venom.layout ]]; then
