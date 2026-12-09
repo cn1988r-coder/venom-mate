@@ -1,0 +1,14 @@
+/* Venom blue accent for GTK4 apps.
+ *
+ * Shelly (the Venom store) runs in "system" theme mode — see
+ * .config/shelly/settings.json — and reads its accent from the desktop
+ * palette. The user's gtk-4.0/gtk.css wins over the theme and the
+ * portal accent, so this is what paints Shelly's buttons, selections
+ * and highlights Venom blue (#2588ff).
+ *
+ * Other GTK4 apps only use these names if they reference them; the
+ * Materia-dark look is unchanged elsewhere.
+ */
+@define-color accent_bg_color #2588ff;
+@define-color accent_color #2588ff;
+@define-color accent_fg_color #ffffff;
