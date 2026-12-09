@@ -1011,23 +1011,31 @@ assert "orientation=bottom" in _layout_text, "MATE layout must have a bottom pan
 assert "orientation=top" in _layout_text, "MATE layout must have a top panel"
 assert "size=40" in _layout_text, "MATE bottom panel must be 40px"
 assert "expand=true" in _layout_text, "MATE panels must expand full width (mate-panel has no floating/length-97 mode)"
-# TWO panels (Carlos, Dec 9, 2026): TOP = Brisk Menu at the left,
-# notification area + clock (time + dd/mm/yyyy date) at the right;
-# BOTTOM = the DOCK (mate-applet-dock — compact icon-only grouped
-# task buttons, the "curtinho" model, NOT the stock wide
-# window-list buttons) + show-desktop at the right.
+# TWO panels (Carlos, Dec 9, 2026; arrangement confirmed
+# ~18:04-18:07 the same day): TOP = Brisk Menu at the left, five
+# plain LAUNCHER objects (object-type=launcher — atalhos puros,
+# sem estado de janela) beside it, notification area + clock
+# (time + dd/mm/yyyy date) at the right; BOTTOM = the DOCK
+# (mate-applet-dock — compact icon-only grouped task buttons, the
+# "curtinho" model: an app opens ON its own dock icon) +
+# show-desktop at the right. Carlos explicitly rejected the stock
+# window list's wide buttons ("não é barra grandona") and the
+# Dock on the top panel; launchers on top + dock at the bottom
+# is the confirmed arrangement.
 assert "applet-iid=BriskMenuFactory::BriskMenu" in _layout_text, "MATE layout must include the Brisk Menu (the Whisker equivalent)"
-assert "applet-iid=DockAppletFactory::DockApplet" in _layout_text, "MATE layout must use the Dock applet (compact grouped icon buttons)"
-assert "WnckletFactory::WindowListApplet" not in _layout_text, "MATE layout must not use the stock window list (Carlos chose the compact dock buttons)"
-assert "object-type=launcher" not in _layout_text, "MATE layout must not use separate launcher objects (pinned apps live in the Dock)"
+assert "applet-iid=DockAppletFactory::DockApplet" in _layout_text, "MATE layout must use the Dock applet (compact grouped icon buttons on the bottom panel)"
+assert "WnckletFactory::WindowListApplet" not in _layout_text, "MATE layout must not use the stock window list (Carlos rejected its wide window buttons, Dec 9, 2026)"
+assert _layout_text.count("\nobject-type=launcher") == 5, f"MATE layout must define exactly 5 launcher objects (got {_layout_text.count(chr(10) + 'object-type=launcher')})"
+for _launcher_desktop in ("caja-browser.desktop", "firefox.desktop", "mate-terminal.desktop", "venom-mensagens.desktop", "matecc.desktop"):
+    assert f"launcher-location=/usr/share/applications/{_launcher_desktop}" in _layout_text, f"MATE layout must have a top-panel launcher pointing at {_launcher_desktop}"
 assert "applet-iid=NotificationAreaAppletFactory::NotificationArea" in _layout_text, "MATE layout must include the notification area (systray)"
 assert "applet-iid=ClockAppletFactory::ClockApplet" in _layout_text, "MATE layout must include the clock applet"
 assert "applet-iid=WnckletFactory::ShowDesktopApplet" in _layout_text, "MATE layout must include the show-desktop applet"
 for _forbidden in ("brave", "ashyterm", "plank", "forja", "bigcommunity", "big-comm", "pamac"):
     assert _forbidden not in _layout_text.lower(), f"MATE layout must not contain {_forbidden}"
-# Object placement: menu/notification-area/clock on the TOP panel,
-# dock/show-desktop on the BOTTOM panel; positions ascend within
-# each panel (visual left-to-right).
+# Object placement: menu/launchers/notification-area/clock on the
+# TOP panel, dock/show-desktop on the BOTTOM panel; positions
+# ascend within each panel (visual left-to-right).
 _obj_sections = re.split(r"\n\[Object ", _layout_text)[1:]
 _obj_panel = {}
 _by_panel = {}
@@ -1038,7 +1046,9 @@ for _sec in _obj_sections:
     _by_panel.setdefault(_tp, []).append(int(re.search(r"position=(\d+)", _sec).group(1)))
 assert _obj_panel.get("menu") == "top" and _obj_panel.get("notification-area") == "top" and _obj_panel.get("clock") == "top", f"Brisk Menu, tray and clock must be on the TOP panel (got {_obj_panel})"
 assert _obj_panel.get("dock") == "bottom" and _obj_panel.get("show-desktop") == "bottom", f"Dock and show-desktop must be on the BOTTOM panel (got {_obj_panel})"
-assert len(_obj_sections) == 5, f"MATE layout must define exactly 5 objects (got {len(_obj_sections)})"
+assert all(_obj_panel.get(_launcher_obj) == "top" for _launcher_obj in ("launcher-caja", "launcher-firefox", "launcher-terminal", "launcher-mensagens", "launcher-settings")), f"All five launchers must be on the TOP panel (got {_obj_panel})"
+assert "window-list" not in _obj_panel, f"MATE layout must not define a window-list object (got {_obj_panel})"
+assert len(_obj_sections) == 10, f"MATE layout must define exactly 10 objects (got {len(_obj_sections)})"
 assert all(_v == sorted(_v) for _v in _by_panel.values()), f"MATE layout positions must ascend within each panel (got {_by_panel})"
 
 # dconf defaults: profile + keyfile.
@@ -1093,6 +1103,10 @@ assert "show-date=true" in _dconf_text, "Clock must keep show-date=true (a data 
 assert "[org/mate/panel/objects/dock/prefs]" in _dconf_text, "MATE defaults must configure the Dock applet at the layout object's prefs path"
 assert "pinned-apps=['caja-browser.desktop', 'firefox.desktop', 'mate-terminal.desktop', 'venom-mensagens.desktop', 'matecc.desktop']" in _dconf_text, "Dock must pin Caja, Firefox, Terminal, Venom Mensagens and Settings"
 assert "multi-ind=true" in _dconf_text, "Dock must show one indicator per open window (multi-ind)"
+# Sem window list: os defaults não podem carregar prefs de um
+# objeto que não existe no layout (o Carlos rejeitou os botões
+# largos da lista de janelas padrão, Dec 9, 2026).
+assert "[org/mate/panel/objects/window-list/prefs]" not in _dconf_text, "MATE defaults must not configure window-list prefs (the layout has no window-list object)"
 assert "mate-applet-dock" in packages and "mate-applet-dock" in iso_packages, "mate-applet-dock must be in both manifests (it provides the compact grouped task buttons)"
 # Caja desktop icons: Home + Trash visible, Computer + Network hidden,
 # volumes shown — the same set the XFCE edition's xfce4-desktop.xml
