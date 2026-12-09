@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# venom — the easy Venom repo command. Just type `venom` in the terminal.
+#
+# Checks the Venom repository for app updates, shows them, and asks if
+# you want to install (answer s for yes, n for no). It never updates the
+# system: system updates are a separate command (`pacman -Syu`,
+# Arch Linux only).
+set -Eeuo pipefail
+
+CONFIG="/etc/pacman-venom.conf"
+
+if [[ ! -r "$CONFIG" ]]; then
+  echo "venom: $CONFIG is missing" >&2
+  exit 1
+fi
+
+echo "Verificando atualizações do Venom..."
+sudo pacman --config "$CONFIG" -Sy
+
+mapfile -t upgradable < <(pacman --config "$CONFIG" -Qqu || true)
+
+# Locale-safe repo filter: list the [venom] repo's packages ONCE with
+# `pacman -Sl venom`. Its output is positional ("repo name version"),
+# identical in every language, so the available version comes from
+# field 3 of the same listing. NEVER parse `pacman -Si` labels here:
+# "Repository"/"Version" are translated (pt-BR prints "Repositório"/
+# "Versão"), which silently matched nothing and hid every update.
+declare -A venom_avail=()
+while read -r _repo _name _version _rest; do
+  venom_avail["$_name"]="$_version"
+done < <(pacman --config "$CONFIG" -Sl venom)
+
+updates=()
+for pkg in "${upgradable[@]}"; do
+  if [[ -v venom_avail["$pkg"] ]]; then
+    updates+=("$pkg")
+  fi
+done
+
+if (( ${#updates[@]} == 0 )); then
+  echo "Nenhuma atualização do Venom."
+  exit 0
+fi
+
+echo "Atualizações disponíveis no repositório Venom:"
+for pkg in "${updates[@]}"; do
+  installed="$(pacman -Q "$pkg" | awk '{print $2}')"
+  available="${venom_avail[$pkg]}"
+  echo "  $pkg: $installed -> $available"
+done
+
+if [[ -t 0 ]]; then
+  read -r -p "Quer instalar? [s/n] " answer || answer=""
+  case "$answer" in
+    s|S|sim|SIM|Sim) ;;
+    *) echo "Tudo bem, nada foi instalado. Para instalar depois: venom-update"; exit 0 ;;
+  esac
+else
+  echo "Para instalar: venom-update"
+  exit 0
+fi
+
+echo "Instalando atualizações do Venom: ${updates[*]}"
+sudo pacman --config "$CONFIG" -S --noconfirm "${updates[@]}"
+echo "Apps do Venom atualizados."

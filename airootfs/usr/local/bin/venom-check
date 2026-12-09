@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# venom-check — only CHECK for Venom repo app updates, without installing.
+#
+# Usage: venom-check
+# It syncs the repo lists and shows which installed apps have a newer
+# version in the Venom repository. To install what it finds, run
+# `venom-update`. System updates are a separate command (`pacman -Syu`,
+# Arch Linux only) and are never shown here.
+set -Eeuo pipefail
+
+CONFIG="/etc/pacman-venom.conf"
+
+if [[ ! -r "$CONFIG" ]]; then
+  echo "venom-check: $CONFIG is missing" >&2
+  exit 1
+fi
+
+echo "Verificando atualizações do repositório Venom..."
+sudo pacman --config "$CONFIG" -Sy
+
+mapfile -t upgradable < <(pacman --config "$CONFIG" -Qqu || true)
+
+# Locale-safe repo filter: list the [venom] repo's packages ONCE with
+# `pacman -Sl venom`. Its output is positional ("repo name version"),
+# identical in every language, so the available version comes from
+# field 3 of the same listing. NEVER parse `pacman -Si` labels here:
+# "Repository"/"Version" are translated (pt-BR prints "Repositório"/
+# "Versão"), which silently matched nothing and hid every update.
+declare -A venom_avail=()
+while read -r _repo _name _version _rest; do
+  venom_avail["$_name"]="$_version"
+done < <(pacman --config "$CONFIG" -Sl venom)
+
+updates=()
+for pkg in "${upgradable[@]}"; do
+  if [[ -v venom_avail["$pkg"] ]]; then
+    updates+=("$pkg")
+  fi
+done
+
+if (( ${#updates[@]} == 0 )); then
+  echo "Nenhuma atualização do Venom."
+  exit 0
+fi
+
+echo "Atualizações disponíveis no repositório Venom:"
+for pkg in "${updates[@]}"; do
+  installed="$(pacman -Q "$pkg" | awk '{print $2}')"
+  available="${venom_avail[$pkg]}"
+  echo "  $pkg: $installed -> $available"
+done
+echo "Para instalar: venom-update"

@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# venom-apply-desktop — Venom desktop for the installed system, step 2 of 2.
+#
+# Runs from the live environment, called by venom-installer as
+# "/usr/local/bin/venom-apply-desktop ${ROOT}", immediately AFTER the
+# installer's user step — i.e. at the first point
+# in the step sequence where the new user and their home directory exist.
+# (pacstrap runs BEFORE the user is created, so venom-pacstrap cannot copy anything into
+# the user's home; it can only seed the target's /etc/skel, which is step 1.)
+#
+# What it does, for every regular user (UID >= 1000) already present in the
+# target:
+#   1. Makes sure the target's /etc/skel holds the Venom config (fallback
+#      copy from the live /etc/skel if venom-pacstrap's copy is missing, so
+#      this step is self-sufficient and later useradd calls get it too).
+#   2. Copies the Venom GTK theme config (gtk-3.0/settings.ini and the
+#      gtk-4.0 settings + Venom blue accent), fastfetch config and the
+#      Shelly store settings (.config/shelly/settings.json, which selects
+#      Shelly's "system" theme mode for the Venom dark look with the
+#      Venom blue accent from .config/gtk-4.0/gtk.css) into that user's
+#      ~/.config, and chowns them to the user's UID:GID from the
+#      target's /etc/passwd.
+#   The MATE settings themselves (panel layout choice, theme,
+#   wallpaper, Marco, Caja) are dconf SYSTEM defaults, not per-user
+#   files: venom-pacstrap copies /etc/dconf into the target, and this
+#   step re-checks that copy below (fallback from the live /etc/dconf)
+#   together with the mate-panel layout file.
+#
+# This is the belt-and-braces half of the fix: step 1 relies on useradd -m
+# copying /etc/skel into the new home, which is standard useradd behaviour
+# but not something useradd documents as a guarantee. This step copies
+# the config explicitly, so the installed desktop is the Venom bottom bar
+# even if useradd did not copy /etc/skel.
+set -Eeuo pipefail
+
+target_root="${1:?usage: venom-apply-desktop <target root mount point>}"
+
+if [[ ! -d "$target_root" ]]; then
+  echo "Target root does not exist: $target_root" >&2
+  exit 1
+fi
+if [[ ! -r "$target_root/etc/passwd" ]]; then
+  echo "Target /etc/passwd is missing" >&2
+  exit 1
+fi
+
+# Source of the Venom config: prefer the target's /etc/skel (seeded by
+# venom-pacstrap), fall back to the live ISO's /etc/skel.
+skel_source=""
+for candidate in "$target_root/etc/skel" /etc/skel; do
+  if [[ -d "$candidate/.config/fastfetch" ]]; then
+    skel_source="$candidate"
+    break
+  fi
+done
+if [[ -z "$skel_source" ]]; then
+  echo "Venom desktop config not found in target or live /etc/skel" >&2
+  exit 1
+fi
+
+# Step 1 fallback: make sure the target's /etc/skel is populated, so any
+# user created later (or by a second run) also gets the Venom desktop.
+for item in .config/gtk-3.0 .config/gtk-4.0 .config/fastfetch .config/shelly; do
+  if [[ -d "$skel_source/$item" && ! -d "$target_root/etc/skel/$item" ]]; then
+    install -d "$target_root/etc/skel/.config"
+    cp -a "$skel_source/$item" "$target_root/etc/skel/$item"
+  fi
+done
+
+# Step 1b fallback: the MATE defaults are system files, not skel files.
+# Make sure the target carries the Venom dconf tree (profile + keyfile
+# sources + compiled databases) and the mate-panel layout file, copying
+# from the live system if venom-pacstrap's copy is missing — without
+# them the installed desktop is stock MATE, not Venom.
+if [[ ! -f "$target_root/etc/dconf/db/local.d/00-venom-mate" && -f /etc/dconf/db/local.d/00-venom-mate ]]; then
+  install -d "$target_root/etc"
+  cp -a /etc/dconf "$target_root/etc/dconf"
+  echo "Installed Venom MATE dconf defaults into target (fallback)"
+fi
+if [[ ! -f "$target_root/usr/share/mate-panel/layouts/venom.layout" && -f /usr/share/mate-panel/layouts/venom.layout ]]; then
+  install -D -m 0644 /usr/share/mate-panel/layouts/venom.layout "$target_root/usr/share/mate-panel/layouts/venom.layout"
+  echo "Installed Venom mate-panel layout into target (fallback)"
+fi
+
+# Step 2b: install the Timeshift/grub-btrfs first-boot recovery files into
+# the target, so the installed system (not just the live ISO) can create
+# snapshots and boot into them from GRUB. The live ISO carries these files
+# under /usr/local/lib/venom and /etc/systemd/system; pacstrap installs
+# packages only, so without this copy the target would have timeshift and
+# grub-btrfs installed but no first-boot setup and no enabled service.
+# venom-installer enables the services later (its services step, which runs
+# after this one), and venom-recovery-setup.service runs once at first boot.
+for recovery_file in usr/local/lib/venom/configure-recovery etc/systemd/system/venom-recovery-setup.service etc/systemd/system/grub-btrfsd.service.d/override.conf; do
+  if [[ -f "/$recovery_file" ]]; then
+    install -d "$target_root/$(dirname "$recovery_file")"
+    cp -a "/$recovery_file" "$target_root/$recovery_file"
+    # The setup script must be executable; the service units must not be.
+    if [[ "$recovery_file" == usr/local/lib/venom/configure-recovery ]]; then
+      chmod 0755 "$target_root/$recovery_file"
+    else
+      chmod 0644 "$target_root/$recovery_file"
+    fi
+    echo "Installed recovery file $recovery_file into target"
+  else
+    echo "Warning: live recovery file /$recovery_file is missing; skipping" >&2
+  fi
+done
+
+# Step 2c: screen brightness persistence (MATE bug, Carlos Dec 9, 2026:
+# the panel came back at maximum after every shutdown) — the root half.
+# The helper and its service are copied exactly like the recovery files
+# above; venom-installer enables venom-brightness-restore.service in
+# its services step (which runs after this one). The session half (the
+# login hook + autostart entry) travels via venom-pacstrap.
+for brightness_file in usr/local/lib/venom/venom-backlight etc/systemd/system/venom-brightness-restore.service; do
+  if [[ -f "/$brightness_file" ]]; then
+    install -d "$target_root/$(dirname "$brightness_file")"
+    cp -a "/$brightness_file" "$target_root/$brightness_file"
+    # The helper must be executable; the service unit must not be.
+    if [[ "$brightness_file" == usr/local/lib/venom/venom-backlight ]]; then
+      chmod 0755 "$target_root/$brightness_file"
+    else
+      chmod 0644 "$target_root/$brightness_file"
+    fi
+    echo "Installed brightness file $brightness_file into target"
+  else
+    echo "Warning: live brightness file /$brightness_file is missing; skipping" >&2
+  fi
+done
+# The systemd-backlight mask is a SYMLINK to /dev/null, not a regular
+# file: venom-brightness-restore deliberately supersedes
+# systemd-backlight@.service, so exactly one mechanism owns the
+# backlight state. cp -a preserves the symlink as-is.
+if [[ -L /etc/systemd/system/systemd-backlight@.service ]]; then
+  install -d "$target_root/etc/systemd/system"
+  cp -a "/etc/systemd/system/systemd-backlight@.service" "$target_root/etc/systemd/system/systemd-backlight@.service"
+  echo "Installed systemd-backlight mask into target"
+else
+  echo "Warning: live systemd-backlight mask is missing; skipping" >&2
+fi
+
+# Step 2: apply the config to every regular user that already has a home.
+found_user=0
+for home_dir in "$target_root"/home/*; do
+  [[ -d "$home_dir" ]] || continue
+  username="$(basename "$home_dir")"
+  # UID:GID from the TARGET's passwd, not the live system's.
+  user_entry="$(grep -E "^${username}:" "$target_root/etc/passwd" || true)"
+  [[ -n "$user_entry" ]] || continue
+  uid="$(cut -d: -f3 <<<"$user_entry")"
+  gid="$(cut -d: -f4 <<<"$user_entry")"
+  # Regular users only: skip system accounts and nobody (65534).
+  if (( uid < 1000 || uid == 65534 )); then
+    continue
+  fi
+  found_user=1
+  for item in .config/gtk-3.0 .config/gtk-4.0 .config/fastfetch .config/shelly; do
+    if [[ -d "$target_root/etc/skel/$item" ]]; then
+      install -d "$home_dir/$item"
+      cp -a "$target_root/etc/skel/$item/." "$home_dir/$item/"
+    else
+      # Lock: never leave a user with a stock-looking desktop. If the
+      # target skel is incomplete even after the fallback copy, refuse
+      # instead of installing a system without the Venom look.
+      echo "Refusing to continue: target /etc/skel/$item is missing — the installed desktop would not be Venom" >&2
+      exit 1
+    fi
+  done
+  chown -R "$uid:$gid" "$home_dir/.config/gtk-3.0" "$home_dir/.config/gtk-4.0" "$home_dir/.config/fastfetch" "$home_dir/.config/shelly" 2>/dev/null || true
+  echo "Applied Venom desktop config to $username ($uid:$gid)"
+done
+
+if (( found_user == 0 )); then
+  echo "Warning: no regular user home found in $target_root; desktop config left in target /etc/skel only" >&2
+fi
+
+echo "Venom desktop applied to the installed system."

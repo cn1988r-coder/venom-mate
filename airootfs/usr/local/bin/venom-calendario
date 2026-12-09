@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# "Calendário" do Venom OS — calendário grande no estilo do Cinnamon,
+# adaptado para o XFCE.
+#
+# No Cinnamon, clicar no relógio do painel abre um painel com o
+# calendário do mês bem visível: a data selecionada escrita por extenso
+# no topo, a grade do mês com o dia de hoje marcado num círculo colorido
+# e uma área de compromissos embaixo. Os applets do Cinnamon não rodam
+# fora dele, então o Venom tem o seu próprio calendário com esse mesmo
+# desenho — janela grande, células de dia grandes, hoje num círculo azul
+# Venom — sem nenhuma conta, rede ou dado externo: é um calendário
+# local, puro.
+#
+# O cabeçalho escreve a data por extenso do jeito que o Carlos pediu:
+# o dia da semana numa linha ("terça-feira") e a data em palavras na
+# outra ("oito do doze de dois mil e vinte e seis").
+#
+# As funções de data e de número por extenso não importam GTK: podem
+# ser importadas e testadas sem uma sessão gráfica (mesmo padrão do
+# venom-nightlight).
+import calendar
+import datetime
+
+VENOM_BLUE = "#2588ff"
+
+# Nomes em pt-BR (grafados à mão para não depender de locale instalado).
+WEEKDAYS_FULL = [
+    "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira",
+    "sexta-feira", "sábado", "domingo",
+]  # índice = date.weekday() (segunda = 0)
+WEEKDAYS_SHORT = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"]
+# A semana começa no domingo, como no Cinnamon em pt-BR.
+MONTHS_FULL = [
+    "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+    "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+]
+
+_UNITS = ["", "um", "dois", "três", "quatro", "cinco", "seis", "sete",
+          "oito", "nove"]
+_TEENS = ["dez", "onze", "doze", "treze", "catorze", "quinze",
+          "dezesseis", "dezessete", "dezoito", "dezenove"]
+_TENS = ["", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta",
+         "setenta", "oitenta", "noventa"]
+_HUNDREDS = ["", "cento", "duzentos", "trezentos", "quatrocentos",
+             "quinhentos", "seiscentos", "setecentos", "oitocentos",
+             "novecentos"]
+
+
+def _under_thousand(n):
+    """Número por extenso de 1 a 999 (sem o 'e' inicial)."""
+    parts = []
+    hundreds, rest = divmod(n, 100)
+    if hundreds:
+        if hundreds == 1 and rest == 0:
+            parts.append("cem")
+        else:
+            parts.append(_HUNDREDS[hundreds])
+    if rest:
+        if rest < 10:
+            parts.append(_UNITS[rest])
+        elif rest < 20:
+            parts.append(_TEENS[rest - 10])
+        else:
+            tens, unit = divmod(rest, 10)
+            word = _TENS[tens]
+            if unit:
+                word += " e " + _UNITS[unit]
+            parts.append(word)
+    return " e ".join(parts)
+
+
+def number_words(n):
+    """Número por extenso em pt-BR para 1..9999 (anos e dias do mês).
+
+    Ex.: 8 -> 'oito', 26 -> 'vinte e seis', 2026 -> 'dois mil e vinte
+    e seis', 1999 -> 'mil novecentos e noventa e nove'.
+    """
+    if not 1 <= n <= 9999:
+        raise ValueError(n)
+    thousands, rest = divmod(n, 1000)
+    if not thousands:
+        return _under_thousand(rest)
+    words = "mil" if thousands == 1 else _UNITS[thousands] + " mil"
+    if rest == 0:
+        return words
+    # Regra do português: 'e' antes do resto quando ele é menor que 100
+    # ou é uma centena exata ('dois mil e vinte e seis', 'mil e cem');
+    # senão, espaço ('mil cento e vinte e três').
+    joiner = " e " if rest < 100 or rest % 100 == 0 else " "
+    return words + joiner + _under_thousand(rest)
+
+
+def date_in_words(day):
+    """(dia_da_semana, data_por_extenso) de um datetime.date.
+
+    Ex.: date(2026, 12, 8) -> ('terça-feira',
+    'oito do doze de dois mil e vinte e seis').
+    """
+    weekday = WEEKDAYS_FULL[day.weekday()]
+    words = (f"{number_words(day.day)} do {number_words(day.month)} "
+             f"de {number_words(day.year)}")
+    return weekday, words
+
+
+def month_title(year, month):
+    """Título do mês exibido na navegação: 'dezembro de 2026'."""
+    return f"{MONTHS_FULL[month - 1]} de {year}"
+
+
+def month_weeks(year, month):
+    """Semanas do mês (listas de 7 datetime.date), começando no domingo,
+    incluindo os dias cinzentos dos meses vizinhos — como no Cinnamon."""
+    cal = calendar.Calendar(firstweekday=6)  # domingo
+    return cal.monthdatescalendar(year, month)
+
+
+def build_ui():
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk
+
+    css = f"""
+    .weekday-title {{
+      font-size: 26px;
+      font-weight: 800;
+    }}
+    .date-words {{
+      font-size: 15px;
+      color: alpha(@theme_fg_color, 0.65);
+    }}
+    .month-title {{
+      font-size: 17px;
+      font-weight: bold;
+    }}
+    .weekday-heading {{
+      font-size: 12px;
+      font-weight: bold;
+      color: alpha(@theme_fg_color, 0.55);
+    }}
+    .day-cell {{
+      min-width: 58px;
+      min-height: 52px;
+      border-radius: 10px;
+    }}
+    .day-num {{
+      font-size: 16px;
+      min-width: 40px;
+      min-height: 40px;
+      border-radius: 999px;
+    }}
+    .day-other-month {{
+      color: alpha(@theme_fg_color, 0.35);
+    }}
+    .day-today {{
+      background-color: {VENOM_BLUE};
+      color: white;
+      font-weight: bold;
+    }}
+    .day-selected {{
+      border: 2px solid {VENOM_BLUE};
+      font-weight: bold;
+    }}
+    .dim {{
+      color: alpha(@theme_fg_color, 0.6);
+    }}
+    """
+
+    class CalendarioWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Calendário")
+            self.set_icon_name("venom")
+            self.set_resizable(False)
+
+            css_provider = Gtk.CssProvider()
+            css_provider.load_from_string(css)
+            Gtk.StyleContext.add_provider_for_display(
+                self.get_display(), css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            self.today = datetime.date.today()
+            self.selected = self.today
+            self.view_year = self.today.year
+            self.view_month = self.today.month
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            root.set_margin_top(20)
+            root.set_margin_bottom(16)
+            root.set_margin_start(22)
+            root.set_margin_end(22)
+            self.set_child(root)
+
+            # Cabeçalho: dia da semana e a data por extenso.
+            self.weekday_label = Gtk.Label()
+            self.weekday_label.add_css_class("weekday-title")
+            self.weekday_label.set_halign(Gtk.Align.START)
+            root.append(self.weekday_label)
+            self.words_label = Gtk.Label()
+            self.words_label.add_css_class("date-words")
+            self.words_label.set_halign(Gtk.Align.START)
+            root.append(self.words_label)
+
+            sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            sep.set_margin_top(14)
+            sep.set_margin_bottom(10)
+            root.append(sep)
+
+            # Navegação do mês: ‹  dezembro de 2026  ›        Hoje
+            nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                          spacing=6)
+            prev_button = Gtk.Button(label="‹")
+            prev_button.add_css_class("flat")
+            prev_button.set_tooltip_text("Mês anterior")
+            prev_button.connect("clicked", self._on_prev_month)
+            nav.append(prev_button)
+            self.month_label = Gtk.Label()
+            self.month_label.add_css_class("month-title")
+            self.month_label.set_hexpand(True)
+            nav.append(self.month_label)
+            next_button = Gtk.Button(label="›")
+            next_button.add_css_class("flat")
+            next_button.set_tooltip_text("Próximo mês")
+            next_button.connect("clicked", self._on_next_month)
+            nav.append(next_button)
+            today_button = Gtk.Button(label="Hoje")
+            today_button.add_css_class("flat")
+            today_button.set_tooltip_text("Voltar para hoje")
+            today_button.connect("clicked", self._on_go_today)
+            nav.append(today_button)
+            root.append(nav)
+
+            # Cabeçalho dos dias da semana (domingo primeiro).
+            headings = Gtk.Grid()
+            headings.set_column_homogeneous(True)
+            headings.set_margin_top(8)
+            headings.set_margin_bottom(2)
+            for col, name in enumerate(WEEKDAYS_SHORT):
+                label = Gtk.Label(label=name)
+                label.add_css_class("weekday-heading")
+                headings.attach(label, col, 0, 1, 1)
+            root.append(headings)
+
+            # Grade do mês (reconstruída a cada navegação/seleção).
+            self.grid = Gtk.Grid()
+            self.grid.set_column_homogeneous(True)
+            self.grid.set_row_homogeneous(True)
+            self.grid.set_column_spacing(2)
+            self.grid.set_row_spacing(2)
+            root.append(self.grid)
+
+            sep2 = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            sep2.set_margin_top(14)
+            sep2.set_margin_bottom(8)
+            root.append(sep2)
+
+            # Área de compromissos (sem fonte de dados por enquanto).
+            agenda_title = Gtk.Label(label="COMPROMISSOS")
+            agenda_title.add_css_class("dim")
+            agenda_title.set_halign(Gtk.Align.START)
+            root.append(agenda_title)
+            self.agenda_label = Gtk.Label()
+            self.agenda_label.add_css_class("dim")
+            self.agenda_label.set_halign(Gtk.Align.START)
+            self.agenda_label.set_margin_top(4)
+            root.append(self.agenda_label)
+
+            self._rebuild()
+
+        def _rebuild(self):
+            """Atualiza cabeçalho, título do mês, grade e compromissos."""
+            weekday, words = date_in_words(self.selected)
+            self.weekday_label.set_label(weekday)
+            self.words_label.set_label(words)
+            self.month_label.set_label(
+                month_title(self.view_year, self.view_month))
+            self.agenda_label.set_label(
+                "Sem compromissos para este dia.")
+
+            child = self.grid.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.grid.remove(child)
+                child = nxt
+
+            weeks = month_weeks(self.view_year, self.view_month)
+            for row, week in enumerate(weeks):
+                for col, day in enumerate(week):
+                    num = Gtk.Label(label=str(day.day))
+                    num.add_css_class("day-num")
+                    # Alinhamento no centro: o rótulo fica no tamanho
+                    # mínimo (quadrado) e o destaque de hoje/selecionado
+                    # sai um círculo de verdade, não uma pílula.
+                    num.set_halign(Gtk.Align.CENTER)
+                    num.set_valign(Gtk.Align.CENTER)
+                    if day.month != self.view_month:
+                        num.add_css_class("day-other-month")
+                    if day == self.today:
+                        num.add_css_class("day-today")
+                    elif day == self.selected:
+                        num.add_css_class("day-selected")
+                    cell = Gtk.Button()
+                    cell.add_css_class("flat")
+                    cell.add_css_class("day-cell")
+                    cell.set_child(num)
+                    cell.connect("clicked", self._on_day_clicked, day)
+                    self.grid.attach(cell, col, row, 1, 1)
+
+        def _on_day_clicked(self, _button, day):
+            self.selected = day
+            if (day.year, day.month) != (self.view_year, self.view_month):
+                self.view_year, self.view_month = day.year, day.month
+            self._rebuild()
+
+        def _shift_month(self, delta):
+            month = self.view_month + delta
+            year = self.view_year
+            while month < 1:
+                month += 12
+                year -= 1
+            while month > 12:
+                month -= 12
+                year += 1
+            self.view_year, self.view_month = year, month
+            self._rebuild()
+
+        def _on_prev_month(self, _button):
+            self._shift_month(-1)
+
+        def _on_next_month(self, _button):
+            self._shift_month(+1)
+
+        def _on_go_today(self, _button):
+            self.selected = self.today
+            self.view_year, self.view_month = self.today.year, self.today.month
+            self._rebuild()
+
+    class CalendarioApp(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id="os.venom.Calendario")
+            settings = Gtk.Settings.get_default()
+            if settings is not None:
+                settings.set_property(
+                    "gtk-application-prefer-dark-theme", True)
+
+        def do_activate(self):
+            window = CalendarioWindow(self)
+            window.present()
+
+    return CalendarioApp()
+
+
+def main():
+    app = build_ui()
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

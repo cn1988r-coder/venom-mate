@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# venom-brightness-login — session half of the Venom MATE brightness
+# persistence fix (Carlos, Dec 9, 2026). Runs once at every MATE
+# session start via /etc/xdg/autostart/venom-brightness.desktop.
+#
+# The bug, proven in mate-power-manager 1.28.1's source
+# (src/gpm-backlight.c): at startup GPM reads its GSettings key
+# org.mate.power-manager brightness-ac (factory default 100.0) into
+# master_percentage, and gpm_backlight_brightness_evaluate_and_set()
+# writes that percentage to the panel at login and on every AC/battery
+# switch. The key is only ever written by GPM's Fn-key handler (and
+# only on AC power) — a level set with the brightness applet slider
+# goes through the D-Bus SetBrightness path, which never touches the
+# key. Net effect: whatever the user set, the next login forces
+# brightness-ac again — 100%, full blast, unless it was changed with
+# the Fn keys while plugged in.
+#
+# The root half of the fix (venom-brightness-restore.service +
+# /usr/local/lib/venom/venom-backlight) restores the hardware level
+# saved at shutdown before LightDM even starts, and re-saves it at
+# every shutdown. This script closes the login leg: it converts the
+# saved level to a percentage and writes it into the user's OWN
+# brightness-ac key. From then on GPM itself keeps the level — at
+# init it reads the key, and if GPM is already running, its
+# settings-changed callback re-evaluates and applies the new value
+# immediately. No root, no polkit, no fighting GPM: the Fn keys and
+# the applet keep working exactly as before, they just stop being
+# forgotten. (On battery, GPM may still scale the level down per its
+# own backlight-battery-reduce policy — that is GPM's intended
+# battery behaviour, not this bug.)
+#
+# A per-user marker (~/.config/venom/brightness-synced) stores the
+# checksum of the state file this session already synced. A later
+# logout/login WITHOUT a shutdown in between does not stomp a level
+# the user changed during the session: the state file only changes
+# when the root service saves at shutdown (or a restore test writes
+# it), and only a changed state file is synced again.
+#
+# Bench override (tests only; unset on a real system):
+#   VENOM_BACKLIGHT_STATE_FILE  default /var/lib/venom/backlight
+set -u
+
+STATE_FILE="${VENOM_BACKLIGHT_STATE_FILE:-/var/lib/venom/backlight}"
+MARKER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/venom"
+MARKER="$MARKER_DIR/brightness-synced"
+MIN_PERCENT=10
+
+[[ -r "$STATE_FILE" ]] || exit 0
+command -v gsettings >/dev/null 2>&1 || exit 0
+
+value=""
+max_saved=""
+while IFS='=' read -r k v; do
+  case "$k" in
+    value) value="$v" ;;
+    max) max_saved="$v" ;;
+  esac
+done <"$STATE_FILE"
+[[ "$value" =~ ^[0-9]+$ && "$max_saved" =~ ^[0-9]+$ ]] || exit 0
+(( max_saved > 0 )) || exit 0
+
+# Only sync a state file this user has not synced yet.
+sum="$(md5sum "$STATE_FILE" 2>/dev/null | cut -d' ' -f1)"
+[[ -n "$sum" ]] || exit 0
+if [[ -r "$MARKER" && "$(cat "$MARKER" 2>/dev/null)" == "$sum" ]]; then
+  exit 0
+fi
+
+# Saved level as a percentage of the saving device's maximum, rounded,
+# clamped to [MIN_PERCENT, 100] — the same floor the root restore
+# applies, so GPM is never told to black the panel out either.
+percent=$(( (value * 100 + max_saved / 2) / max_saved ))
+(( percent < MIN_PERCENT )) && percent=$MIN_PERCENT
+(( percent > 100 )) && percent=100
+
+if gsettings set org.mate.power-manager brightness-ac "$percent.0" 2>/dev/null; then
+  install -d -m 0755 "$MARKER_DIR" 2>/dev/null || mkdir -p "$MARKER_DIR"
+  printf '%s\n' "$sum" >"$MARKER" 2>/dev/null || true
+fi
+exit 0
