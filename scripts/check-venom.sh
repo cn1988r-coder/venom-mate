@@ -549,12 +549,12 @@ assert len(_mensagens_pkg) == 85804 and _hashlib_pkg.sha256(_mensagens_pkg).hexd
 # (desktop-agnostic), and it is why mate-system-monitor stays out of
 # the manifests (asserted in the manifest block above).
 assert "venom-monitor" in aur_builder, "Package staging is missing venom-monitor (Venom's own system monitor)"
-assert "venom-monitor-1.0-1-any.pkg.tar.zst.b64" in aur_builder, "build-aur-packages.sh must decode the staged venom-monitor package into /repo"
-assert "3c22af8335b904875596c989125f0ae6b6536e7f238f8fc84a94198c527c88ea" in aur_builder, "build-aur-packages.sh must verify the staged venom-monitor package against its pinned sha256"
-_monitor_b64 = root / "scripts/venom-monitor-1.0-1-any.pkg.tar.zst.b64"
-assert _monitor_b64.exists(), "Staged venom-monitor package transport (scripts/venom-monitor-1.0-1-any.pkg.tar.zst.b64) is missing"
+assert "venom-monitor-1.0-2-any.pkg.tar.zst.b64" in aur_builder, "build-aur-packages.sh must decode the staged venom-monitor package into /repo"
+assert "446679b2ecdc05edce66549b4ca0200df3b20e8eae4cb69b3a70709a7a337b72" in aur_builder, "build-aur-packages.sh must verify the staged venom-monitor package against its pinned sha256"
+_monitor_b64 = root / "scripts/venom-monitor-1.0-2-any.pkg.tar.zst.b64"
+assert _monitor_b64.exists(), "Staged venom-monitor package transport (scripts/venom-monitor-1.0-2-any.pkg.tar.zst.b64) is missing"
 _monitor_pkg = _b64_pkg.b64decode(_monitor_b64.read_text())
-assert len(_monitor_pkg) == 8394 and _hashlib_pkg.sha256(_monitor_pkg).hexdigest() == "3c22af8335b904875596c989125f0ae6b6536e7f238f8fc84a94198c527c88ea", "Staged venom-monitor package does not match the approved 1.0-1 package (size/sha256)"
+assert len(_monitor_pkg) == 42372 and _hashlib_pkg.sha256(_monitor_pkg).hexdigest() == "446679b2ecdc05edce66549b4ca0200df3b20e8eae4cb69b3a70709a7a337b72", "Staged venom-monitor package does not match the approved 1.0-1 package (size/sha256)"
 
 # Shelly is PINNED to 3.2.1 (Carlos, Dec 9, 2026): the last release
 # before upstream's "Pearl" redesign (3.3.0+), which he rejected as
@@ -1016,7 +1016,7 @@ assert "applet-iid=BriskMenuFactory::BriskMenu" in _layout_text, "MATE layout mu
 assert "applet-iid=DockAppletFactory::DockApplet" in _layout_text, "MATE layout must use the Dock applet (compact grouped icon buttons)"
 assert "WnckletFactory::WindowListApplet" not in _layout_text, "MATE layout must not use the stock window list (Carlos chose the compact dock buttons)"
 assert "object-type=launcher" not in _layout_text, "MATE layout must not use separate launcher objects (pinned apps live in the Dock)"
-assert "applet-iid=NotificationAreaAppletFactory::NotificationAreaApplet" in _layout_text, "MATE layout must include the notification area (systray)"
+assert "applet-iid=NotificationAreaAppletFactory::NotificationArea" in _layout_text, "MATE layout must include the notification area (systray)"
 assert "applet-iid=ClockAppletFactory::ClockApplet" in _layout_text, "MATE layout must include the clock applet"
 assert "applet-iid=WnckletFactory::ShowDesktopApplet" in _layout_text, "MATE layout must include the show-desktop applet"
 for _forbidden in ("brave", "ashyterm", "plank", "forja", "bigcommunity", "big-comm", "pamac"):
