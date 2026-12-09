@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Venom OS</vendor>
+  <vendor_url>https://github.com/cn1988r-coder/forja-iso</vendor_url>
+
+  <!-- Action used by `pkexec /usr/local/bin/venom-installer`: the
+       defaults ask for the admin password everywhere, and the live
+       session's rules file (49-venom-installer.rules) answers YES
+       for liveuser only. -->
+  <action id="os.venom.Installer.pkexec.run">
+    <description>Executar o Instalador do Venom OS</description>
+    <message>É necessária autenticação para executar o Instalador do Venom OS.</message>
+    <icon_name>venom</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/venom-installer</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>
