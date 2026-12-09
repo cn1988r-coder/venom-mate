@@ -60,9 +60,26 @@ build_aur grub-btrfs-git
 
 # Shelly (Shelly-ALPM) is the Venom OS store: a modern GTK4 package manager
 # for Arch, talking directly to libalpm, with official repos, AUR, Flatpak
-# and AppImage support. It is not in the official Arch repositories, so it
-# is built here from the AUR package `shelly` (source: Seafoam-Labs/Shelly-ALPM).
-build_aur shelly
+# and AppImage support. It is PINNED to version 3.2.1 (Carlos, Dec 9,
+# 2026): 3.2.1 is the last release before upstream's "Pearl" redesign
+# (3.3.0+) made the interface ugly in his judgement — big buttons, not
+# responsive — and he approved the 3.2.1 screenshots as the Shelly he
+# remembers. The AUR would build the current 3.4.x, so shelly is NOT
+# built here: the exact bench-proven 3.2.1 packages travel in this
+# profile as base64 — the same transport as venom-mensagens and
+# venom-monitor — and are decoded into /repo with their sha256 pinned,
+# so a corrupted or swapped staging file fails the build loudly. The
+# installed system also carries IgnorePkg = shelly (pacman.conf), so a
+# system update can never silently upgrade the store to the redesign.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+base64 -d "${SCRIPT_DIR}/shelly-3.2.1-1-x86_64.pkg.tar.zst.b64" \
+  > /repo/shelly-3.2.1-1-x86_64.pkg.tar.zst
+printf '%s  %s\n' "ebeb43d928e8071aff85430bee4bfa0dcc65fee9b09a99941990d9a1d01ec6ec" \
+  "/repo/shelly-3.2.1-1-x86_64.pkg.tar.zst" | sha256sum -c -
+base64 -d "${SCRIPT_DIR}/shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst.b64" \
+  > /repo/shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst
+printf '%s  %s\n' "58f53c3135df65318d8f185ddd97fcdfcc170dcb0965cd7189f2ec7c869e21cb" \
+  "/repo/shelly-flatpak-backend-3.2.1-1-x86_64.pkg.tar.zst" | sha256sum -c -
 
 # brisk-menu: the advanced menu for MATE (the Whisker equivalent of
 # this edition). AUR-only (verified Dec 9, 2026: Arch RPC info returns
