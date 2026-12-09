@@ -303,6 +303,25 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   unset _venom_theme
 fi
 
+# Bibata cursor trim (Dec 9, 2026 — the MATE ISO came out at 2.01 GiB,
+# over GitHub's 2 GiB per-file Release limit, so the Release publish
+# failed). The AUR bibata-cursor-theme package ships TWELVE variants
+# (~28 MB each, ~337 MB installed) but Venom only ever uses
+# Bibata-Modern-Classic — it is the cursor in the GTK settings.ini
+# below and in the dconf defaults. The other eleven variants are dead
+# weight in the live image, so they are removed HERE, in the live root
+# only: the installed system still gets the full package from the repo
+# via pacstrap (venom-pacstrap never copies /usr/share/icons/Bibata*),
+# so every variant stays available after install. Keeps the ISO ~280 MB
+# lighter with zero visible change.
+for _venom_cursor in /usr/share/icons/Bibata-*; do
+  case "$_venom_cursor" in
+    */Bibata-Modern-Classic) ;;
+    *) rm -rf "$_venom_cursor" ;;
+  esac
+done
+unset _venom_cursor
+
 # MATE / GTK defaults for the live user (Materia-dark, venom, Noto Sans).
 # The panel layout ships as a static mate-panel layout file
 # (/usr/share/mate-panel/layouts/venom.layout in the profile) and the
