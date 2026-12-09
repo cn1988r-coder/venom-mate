@@ -1,0 +1,14 @@
+# Keep the Venom OS identity after `filesystem` package updates: that
+# package owns /etc/os-release, so an update would restore Arch's file.
+# This hook rewrites it as Venom OS right after every install/upgrade
+# of `filesystem`.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = filesystem
+
+[Action]
+Description = Restoring Venom OS identity (os-release)...
+When = PostTransaction
+Exec = /usr/local/bin/venom-os-release
