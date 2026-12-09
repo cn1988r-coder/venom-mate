@@ -1,0 +1,176 @@
+# Venom OS live ISO package list (complete: no base profile is copied
+# underneath, unlike the old Arch profile which started from archiso's
+# releng). AUR packages (papirus-folders, bibata-cursor-theme,
+# shelly, grub-btrfs-git, bigicons-papient, brisk-menu) are NOT listed
+# here: scripts/build-iso.sh appends them from the locally built /repo.
+# The live system runs the LTS kernel only — the regular `linux`
+# package must never appear here (see IgnorePkg in pacman.conf).
+
+# Base system
+base
+linux-firmware
+linux-firmware-marvell
+intel-ucode
+amd-ucode
+xorg-server
+mesa
+# VA-API video acceleration for Intel iGPUs (Carlos, Dec 9, 2026 —
+# videos must play smooth, never stutter): BOTH Intel drivers, so
+# libva picks the right one for whatever i3 generation is in the
+# machine (intel-media-driver = iHD, Broadwell/Gen8 and newer;
+# libva-intel-driver = i965, older generations). libva itself comes
+# in as their dependency. libva-utils ships vainfo for diagnosis.
+intel-media-driver
+libva-intel-driver
+libva-utils
+linux-lts
+linux-lts-headers
+mkinitcpio
+mkinitcpio-archiso
+mkinitcpio-nfs-utils
+nbd
+curl
+gnupg
+openssl
+pv
+btrfs-progs
+dosfstools
+e2fsprogs
+exfatprogs
+ntfs-3g
+cryptsetup
+device-mapper
+grub
+efibootmgr
+efitools
+memtest86+
+memtest86+-efi
+networkmanager
+network-manager-applet
+wpa_supplicant
+wireless-regdb
+lightdm
+lightdm-gtk-greeter
+accountsservice
+
+# Hardware / firmware / diagnostics
+sof-firmware
+alsa-firmware
+usbutils
+smartmontools
+inxi
+
+# Terminal basics
+nano
+less
+wget
+rsync
+unzip
+git
+sudo
+arch-install-scripts
+syslinux
+
+# MATE desktop (explicit packages only: never the mate / mate-extra
+# groups, which cause interactive selection in CI). Caja is the file
+# manager (no Thunar in this edition); the Caja extension packages
+# mirror the old Thunar extras one-to-one (archive handling is built
+# into Caja+Engrampa; caja-actions replaces Thunar's custom actions,
+# caja-open-terminal the "Open Terminal Here" action, caja-share the
+# shares plugin, caja-audio-video-properties the media-tags plugin).
+# brisk-menu (the Whisker-equivalent advanced menu) is AUR-only: it is
+# NOT listed here — scripts/build-iso.sh appends it from the locally
+# built /repo, like shelly. dconf carries the Venom MATE defaults
+# (panel layout choice, theme, wallpaper) as a system database.
+mate-desktop
+mate-panel
+mate-applet-dock
+mate-session-manager
+mate-settings-daemon
+mate-control-center
+mate-menus
+marco
+caja
+caja-actions
+caja-audio-video-properties
+caja-open-terminal
+caja-share
+mate-terminal
+pluma
+atril
+eom
+engrampa
+mate-media
+mate-power-manager
+mate-notification-daemon
+mate-polkit
+mate-icon-theme
+mate-themes
+mate-screensaver
+mate-calc
+mate-utils
+dconf
+pavucontrol
+gvfs
+gvfs-afc
+gvfs-gphoto2
+gvfs-mtp
+gvfs-smb
+xorg-xinit
+xorg-bdftopcf
+xorg-iceauth
+xorg-mkfontscale
+xorg-sessreg
+xorg-setxkbmap
+xorg-smproxy
+xorg-x11perf
+xorg-xauth
+xorg-xbacklight
+xorg-xcmsdb
+xorg-xcursorgen
+xorg-xdpyinfo
+xorg-xdriinfo
+xorg-xev
+xorg-xgamma
+xorg-xhost
+xorg-xinput
+xorg-xkbcomp
+xorg-xkbevd
+xorg-xkbprint
+xorg-xkbutils
+xorg-xkill
+xorg-xlsatoms
+xorg-xlsclients
+xorg-xmodmap
+xorg-xpr
+xorg-xrandr
+xorg-xrdb
+xorg-xrefresh
+xorg-xset
+xorg-xsetroot
+xorg-xvinfo
+xorg-xwd
+xorg-xwininfo
+xorg-xwud
+xdg-user-dirs
+btop
+
+# Apps (the only desktop apps Venom ships: Firefox, Shelly, Timeshift,
+# Venom Mensagens — Venom Mensagens comes from the build append, not
+# from here)
+firefox
+flatpak
+bluez
+bluez-utils
+blueman
+pipewire
+pipewire-pulse
+pipewire-alsa
+wireplumber
+materia-gtk-theme
+papirus-icon-theme
+noto-fonts
+noto-fonts-emoji
+timeshift
+cronie
+fastfetch
