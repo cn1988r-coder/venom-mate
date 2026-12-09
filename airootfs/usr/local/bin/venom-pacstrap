@@ -103,8 +103,8 @@ done
 # loop above: if the Venom MATE defaults are missing from the live
 # ISO, refuse instead of installing a stock-looking system.
 if [[ -f /etc/dconf/db/local.d/00-venom-mate && -f /etc/dconf/profile/user ]]; then
-  install -d "$target_root/etc"
-  cp -a /etc/dconf "$target_root/etc/dconf"
+  install -d "$target_root/etc/dconf"
+  cp -a /etc/dconf/. "$target_root/etc/dconf/"
 else
   echo "Refusing to install: live /etc/dconf Venom MATE defaults are missing — the installed desktop would not be Venom" >&2
   exit 1
