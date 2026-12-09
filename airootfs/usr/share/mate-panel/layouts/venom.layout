@@ -15,24 +15,30 @@
 # at the right the notification area (tray) and the clock — the
 # clock always shows the time + the dd/mm/yyyy date (its prefs
 # are the dconf defaults in 00-venom-mate, object "clock").
-# BOTTOM panel (40px): the DOCK (mate-applet-dock: compact
-# icon-only buttons — an app opens ON its own icon, its windows
-# grouped under it, pinned apps merged with running apps, one
-# indicator dot per open window; the pinned apps and indicator
-# behaviour are the dock's own dconf prefs in 00-venom-mate),
+# BOTTOM panel (40px): the STOCK MATE window list
+# (WnckletFactory::WindowListApplet — the "barra padrão", the
+# standard window-button bar; factory defaults, with ONE
+# configured pref in 00-venom-mate: group-windows='always',
+# so windows of the same program stack into a single button)
 # and show-desktop at the right edge.
-# Carlos's confirmed arrangement (Dec 9, 2026, ~18:04-18:07):
-# "atalho em cima, janela embaixo" — the shortcuts live on top,
-# and the open windows live on the bottom DOCK icons (NOT in a
-# wide window-list bar: he explicitly rejected the stock window
-# list's big buttons, "não é barra grandona"). An intermediate
-# arrangement with the Dock itself on the top panel was also
-# rejected — the top icons must be plain launchers.
+# Carlos's final arrangement (Dec 9, 2026): "atalho em cima,
+# janela embaixo" — the shortcuts live on top (~18:04-18:07),
+# and the open windows live on the bottom panel. The bottom
+# panel first carried the mate-applet-dock extension; Carlos
+# removed it the same day (~18:27) after the multi-dot
+# indicator complaint: "Deixa a barra padrão. É o que vai
+# funcionar" — the stock window list is the standard bar that
+# works, so the Dock object is gone from this layout (the
+# mate-applet-dock package stays installed; it is simply not
+# placed on any panel). An intermediate arrangement with the
+# Dock itself on the top panel was also rejected — the top
+# icons must be plain launchers.
 # Differences from the XFCE bar, honestly: mate-panel has no
 # floating mode (the panels are docked full-width, not length-97
-# floating), and the dock's running indicator is dots — one per
-# window, up to 4 — NOT a numeric badge (the applet has no such
-# option; hovering a button lists the app's windows instead).
+# floating), and the stock window list shows wide text buttons
+# (one per program, with that program's windows stacked into
+# it — group-windows='always'), unlike the XFCE docklike's
+# icon-only buttons.
 [Toplevel top]
 orientation=top
 expand=true
@@ -101,9 +107,9 @@ position=95
 panel-right-stick=true
 locked=true
 
-[Object dock]
+[Object window-list]
 object-type=applet
-applet-iid=DockAppletFactory::DockApplet
+applet-iid=WnckletFactory::WindowListApplet
 toplevel-id=bottom
 position=0
 locked=true
