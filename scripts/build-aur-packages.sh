@@ -128,7 +128,7 @@ printf '%s  %s\n' "682a36d2a8abe3af72affe5fb98e90b73d3d109251950f0fdfd9ae5687603
 # so the XFCE edition can ship it too. Same staging as venom-mensagens:
 # NOT in the AUR, travels as base64 in scripts/, decoded into /repo
 # here, sha256 pinned to the approved 1.0-1 package.
-base64 -d "${SCRIPT_DIR}/venom-monitor-1.0-1-any.pkg.tar.zst.b64" \
-  > /repo/venom-monitor-1.0-1-any.pkg.tar.zst
-printf '%s  %s\n' "3c22af8335b904875596c989125f0ae6b6536e7f238f8fc84a94198c527c88ea" \
-  "/repo/venom-monitor-1.0-1-any.pkg.tar.zst" | sha256sum -c -
+base64 -d "${SCRIPT_DIR}/venom-monitor-1.0-2-any.pkg.tar.zst.b64" \
+  > /repo/venom-monitor-1.0-2-any.pkg.tar.zst
+printf '%s  %s\n' "446679b2ecdc05edce66549b4ca0200df3b20e8eae4cb69b3a70709a7a337b72" \
+  "/repo/venom-monitor-1.0-2-any.pkg.tar.zst" | sha256sum -c -
