@@ -1,0 +1,25 @@
+[Unit]
+Description=Venom OS screen brightness persistence (restore on boot, save on shutdown)
+Documentation=file:///usr/local/lib/venom/venom-backlight
+# The root half of the MATE brightness fix (Carlos, Dec 9, 2026):
+# mate-power-manager forces its brightness-ac level (default 100%) at
+# every login and forgets levels set with the applet slider, so the
+# panel came back at maximum after every shutdown. This service is the
+# single owner of the hardware level across reboots: it restores the
+# level saved in /var/lib/venom/backlight early at boot, before the
+# display manager, and saves the current level again on clean
+# shutdown. systemd-backlight@.service is masked in this profile (a
+# symlink to /dev/null next to this unit): one mechanism owns the
+# backlight state, not two restoring/saving over each other.
+DefaultDependencies=no
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/venom/venom-backlight restore
+ExecStop=/usr/local/lib/venom/venom-backlight save
+
+[Install]
+WantedBy=multi-user.target
