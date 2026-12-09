@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Venom Night Light
+Comment=Applies the Venom night light at session start and follows the schedule
+Exec=/usr/local/bin/venom-nightlight --watch
+Icon=venom
+Terminal=false
+Categories=Settings;
+OnlyShowIn=MATE;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Venom Wallpaper
+Comment=Applies the Venom wallpaper to the connected monitor at session start
+Exec=/usr/local/bin/venom-wallpaper
+Icon=venom
+Terminal=false
+Categories=System;
+OnlyShowIn=MATE;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

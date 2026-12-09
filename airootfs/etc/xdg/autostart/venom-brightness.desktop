@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Venom Brightness
+Comment=Feeds the brightness level saved at shutdown back into the MATE power manager at session start, so the panel does not come back at maximum
+Exec=/usr/local/bin/venom-brightness-login
+Icon=venom
+Terminal=false
+Categories=Settings;
+OnlyShowIn=MATE;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
